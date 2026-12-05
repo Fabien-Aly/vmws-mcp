@@ -39,6 +39,7 @@ Pas de suppression de VM, pas de dossiers partagés, pas de redirection de ports
   Le script envoyé dans la VM s'efface dès qu'il a tourné, et sa copie locale aussitôt après l'envoi.
 - **vmrun sans shell** : liste d'arguments, valeurs commençant par `-` refusées, délais bornés.
 - **VM protégées** (`protected = true`) : retour ou suppression de snapshot refusés.
+- **VM chiffrées** (souvent les Windows 11 avec vTPM) : gérées via `vmws-mcp set-vm-password`.
 - Limite connue : `vmrun` reçoit le mot de passe invité en argument (`-gp`), donc visible des autres
   programmes de l'hôte pendant l'appel. C'est une contrainte de vmrun lui-même.
 
@@ -63,7 +64,8 @@ Enregistrer les mots de passe invités (saisie masquée) :
 ```powershell
 .venv\Scripts\vmws-mcp set-credential "MaVM" Administrateur
 .venv\Scripts\vmws-mcp set-credential "*" Administrateur    # valable pour toutes les VM
-.venv\Scripts\vmws-mcp set-secret DSRM_PASSWORD
+.venv\Scripts\vmws-mcp set-vm-password "MaVM"              # seulement pour une VM chiffrée
+.venv\Scripts\vmws-mcp set-secret DSRM_PASSWORD            # utilisable dans les scripts : {{secret:DSRM_PASSWORD}}
 ```
 
 Configuration facultative `%USERPROFILE%\.vmws-mcp\config.toml` :
