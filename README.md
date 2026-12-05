@@ -1,56 +1,61 @@
 # vmws-mcp
 
-> **EN** — A small, cautious MCP server that lets an AI agent (Claude Code, etc.) drive **VMware Workstation Pro on Windows**
-> through `vmrun`: power, snapshots, clones, file copy, screenshots, and **run PowerShell/bash scripts inside the VM with
-> output and exit code** (Active Directory, Windows roles, Linux packages…). Passwords live in Windows Credential Manager and
-> never reach the agent. Ships with an agent skill (`skills/vmws-admin`) with step-by-step recipes. Docs are in French.
+[![English](https://img.shields.io/badge/lang-English-blue)](README.md) [![Français](https://img.shields.io/badge/lang-Fran%C3%A7ais-lightgrey)](README.fr.md)
 
-Serveur MCP minimal et prudent pour **VMware Workstation Pro** sous Windows, basé sur `vmrun`
-(aucun service vmrest à lancer). Écrit après l'audit de `ZacharyZcR/vmware-mcp` pour en corriger les défauts.
+A small, cautious MCP server that lets an AI agent (Claude Code or any MCP client) drive **VMware Workstation Pro on
+Windows** through `vmrun` (no vmrest service needed), designed so the agent can administer VMs without ever seeing a
+password.
 
-## Outils (17)
+Beyond power and snapshots, it can **run PowerShell or bash scripts inside a VM and return their output and exit code**:
+install Windows roles, build an Active Directory forest, join a domain, update Linux packages… It ships with an agent
+skill (`skills/vmws-admin`) containing the rules and step-by-step recipes.
 
-| # | Outil | Rôle | Risque |
+> Tool messages and the skill are written in French; the tools themselves are language-agnostic.
+
+## Tools (17)
+
+| # | Tool | Purpose | Risk |
 |---|---|---|---|
-| 1 | `vm_list` | VM connues, état, système, protection | lecture |
-| 2 | `vm_start` | démarrer (gui ou non) | modif |
-| 3 | `vm_stop` | arrêter (soft / hard) | **destructif** |
-| 4 | `vm_reset` | redémarrer (soft / hard) | **destructif** |
-| 5 | `vm_suspend` | mettre en veille | modif |
-| 6 | `snapshot_list` | arbre des snapshots | lecture |
-| 7 | `snapshot_take` | prendre un snapshot | modif |
-| 8 | `snapshot_revert` | revenir à un snapshot (refusé si VM protégée) | **destructif** |
-| 9 | `snapshot_delete` | supprimer un snapshot (refusé si VM protégée) | **destructif** |
-| 10 | `vm_clone` | clone complet ou lié, dans `clone_dir` | modif |
-| 11 | `guest_ip` | IP de l'invité, attend les VMware Tools | lecture |
-| 12 | `guest_tools_state` | état des VMware Tools | lecture |
-| 13 | `guest_copy_to` | dossier d'échange → invité | modif |
-| 14 | `guest_copy_from` | invité → dossier d'échange | modif |
-| 15 | `vm_screenshot` | capture d'écran (image renvoyée à l'agent) | lecture |
-| + | `guest_exec` | script PowerShell (Windows) ou bash (Linux) dans la VM, avec sortie et code de retour | **destructif** |
-| + | `guest_job` | suivre une tâche longue lancée en arrière-plan | lecture |
+| 1 | `vm_list` | known VMs, state, guest OS, protection, encryption | read |
+| 2 | `vm_start` | power on (gui or headless) | change |
+| 3 | `vm_stop` | power off (soft / hard) | **destructive** |
+| 4 | `vm_reset` | restart (soft / hard) | **destructive** |
+| 5 | `vm_suspend` | suspend | change |
+| 6 | `snapshot_list` | snapshot tree | read |
+| 7 | `snapshot_take` | take a snapshot | change |
+| 8 | `snapshot_revert` | revert to a snapshot (refused on protected VMs) | **destructive** |
+| 9 | `snapshot_delete` | delete a snapshot (refused on protected VMs) | **destructive** |
+| 10 | `vm_clone` | full or linked clone, into `clone_dir` | change |
+| 11 | `guest_ip` | guest IP address, waits for VMware Tools | read |
+| 12 | `guest_tools_state` | VMware Tools state | read |
+| 13 | `guest_copy_to` | exchange folder → guest | change |
+| 14 | `guest_copy_from` | guest → exchange folder | change |
+| 15 | `vm_screenshot` | screenshot, returned to the agent as an image | read |
+| + | `guest_exec` | PowerShell (Windows) or bash (Linux) script in the VM, with output and exit code | **destructive** |
+| + | `guest_job` | follow a long-running background job | read |
 
-Pas de suppression de VM, pas de dossiers partagés, pas de redirection de ports : volontairement absents.
+No VM deletion, no shared folders, no port forwarding: deliberately left out.
 
-## Garde-fous
+## Guardrails
 
-- **VM désignées par leur nom** : seules les VM de l'inventaire Workstation et de `clone_dir` sont accessibles,
-  jamais un chemin `.vmx` arbitraire.
-- **Fichiers de l'hôte** : uniquement dans le dossier d'échange (`exchange_dir`), chemins relatifs, sans `..`.
-- **Mots de passe** : dans le Gestionnaire d'identification Windows, saisis par l'utilisateur (`set-credential`,
-  `set-secret`), jamais par l'agent. Les scripts utilisent `{{secret:NOM}}` ; toute sortie est masquée (`***`).
-  Le script envoyé dans la VM s'efface dès qu'il a tourné, et sa copie locale aussitôt après l'envoi.
-- **vmrun sans shell** : liste d'arguments, valeurs commençant par `-` refusées, délais bornés.
-- **VM protégées** (`protected = true`) : retour ou suppression de snapshot refusés.
-- Limite connue : `vmrun` reçoit le mot de passe invité en argument (`-gp`), donc visible des autres
-  programmes de l'hôte pendant l'appel. C'est une contrainte de vmrun lui-même.
+- **VMs are addressed by name**: only VMs from the Workstation inventory and `clone_dir` are reachable, never an
+  arbitrary `.vmx` path.
+- **Host files**: only inside the exchange folder (`exchange_dir`), relative paths, no `..`.
+- **Passwords**: stored in Windows Credential Manager, typed by the user (`set-credential`, `set-secret`), never by the
+  agent. Scripts reference `{{secret:NAME}}`; every output is masked (`***`). The script sent to the VM deletes itself
+  once it has run, and its local copy is removed right after upload.
+- **vmrun without a shell**: argument lists, values starting with `-` rejected, bounded timeouts.
+- **Protected VMs** (`protected = true`): snapshot revert and delete are refused.
+- **Encrypted VMs** (often Windows 11 with a vTPM) are supported via `vmws-mcp set-vm-password`.
+- Known limit: `vmrun` takes the guest password as an argument (`-gp`), so other programs on the host can see it while
+  the call runs. This is a vmrun constraint.
 
-## Prérequis
+## Requirements
 
-- Windows 10/11 avec **VMware Workstation Pro** 17 ou plus récent (testé sur 26.0.1), sans service vmrest.
-- Python 3.11+ et [uv](https://docs.astral.sh/uv/) (ou pip).
-- Dans chaque VM : VMware Tools installés et un compte invité avec mot de passe
-  (sous Windows, le compte **Administrateur intégré**, qui n'est pas filtré par l'UAC).
+- Windows 10/11 with **VMware Workstation Pro** 17 or later (tested on 26.0.1); no vmrest service.
+- Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or pip).
+- In each VM: VMware Tools installed and a guest account with a password (on Windows, the **built-in Administrator**
+  account, which is not filtered by UAC).
 
 ## Installation
 
@@ -61,69 +66,69 @@ uv venv .venv
 uv pip install -e ".[dev]"
 ```
 
-Enregistrer les mots de passe invités (saisie masquée) :
+Store guest passwords (hidden input):
 
 ```powershell
-.venv\Scripts\vmws-mcp set-credential "MaVM" Administrateur
-.venv\Scripts\vmws-mcp set-credential "*" Administrateur    # valable pour toutes les VM
-.venv\Scripts\vmws-mcp set-secret DSRM_PASSWORD
+.venv\Scripts\vmws-mcp set-credential "MyVM" Administrator
+.venv\Scripts\vmws-mcp set-credential "*" Administrator     # applies to every VM
+.venv\Scripts\vmws-mcp set-vm-password "MyVM"               # only for encrypted VMs
+.venv\Scripts\vmws-mcp set-secret DSRM_PASSWORD             # usable in scripts as {{secret:DSRM_PASSWORD}}
 ```
 
-Configuration facultative `%USERPROFILE%\.vmws-mcp\config.toml` :
+Optional configuration in `%USERPROFILE%\.vmws-mcp\config.toml`:
 
 ```toml
-exchange_dir = "C:/Users/<toi>/vmws-exchange"
-clone_dir = "C:/Users/<toi>/Documents/Virtual Machines"
+exchange_dir = "C:/Users/<you>/vmws-exchange"
+clone_dir = "C:/Users/<you>/Documents/Virtual Machines"
 
-[vms."MaVM"]
-user = "Administrateur"
+[vms."MyVM"]
+user = "Administrator"
 
 [vms."DC01"]
-user = "Administrateur"
+user = "Administrator"
 protected = true
 ```
 
-Brancher sur Claude Code :
+Register with Claude Code:
 
 ```powershell
-claude mcp add vmws --scope user -- "<chemin du clone>\.venv\Scripts\vmws-mcp.exe"
+claude mcp add vmws --scope user -- "<clone path>\.venv\Scripts\vmws-mcp.exe"
 ```
 
-Le skill `skills/vmws-admin/SKILL.md` (règles et recettes AD, jonction au domaine, Linux) se copie dans
+Copy the skill `skills/vmws-admin/SKILL.md` (rules, AD recipes, domain join, Linux) to
 `%USERPROFILE%\.claude\skills\vmws-admin\`.
 
-## Créer une VM Windows 11 de lab (sans clic)
+## Create a Windows 11 lab VM (zero clicks)
 
-`tools/new_win11_vm.py` prépare une VM Windows 11 fr-FR à installation automatique : contournement TPM / Secure Boot
-(une vTPM imposerait le chiffrement de la VM, impossible à créer en ligne de commande), compte Administrateur activé,
-VMware Tools installés à la première ouverture de session, mot de passe aléatoire rangé directement dans le coffre.
+`tools/new_win11_vm.py` prepares a Windows 11 (fr-FR) VM with an unattended install: TPM / Secure Boot checks bypassed
+(a vTPM would force VM encryption, which cannot be created from the command line), built-in Administrator enabled,
+VMware Tools installed at first logon, random password stored straight into Credential Manager.
 
 ```powershell
 uv pip install -e ".[tools]"
 .venv\Scripts\python tools\new_win11_vm.py W11-LAB --iso C:\ISO\Win11_fr-fr.iso
 ```
 
-Puis : démarrer la VM, lancer `tools\vnc_space.py 5971 25` (appuie sur Espace au « Press any key to boot from CD »),
-attendre `guest_tools_state` = `running`, et **retirer du .vmx l'accès VNC et l'ISO `vmws-unattend.iso`**
-(elle contient le mot de passe). `tools\vnc_ctl.py` et `tools\vnc_shot.py` permettent de piloter / voir la VM par VNC
-avant l'installation des Tools.
+Then: start the VM, run `tools\vnc_space.py 5971 25` (presses Space at "Press any key to boot from CD"), wait for
+`guest_tools_state` = `running`, and **remove VNC access and the `vmws-unattend.iso` disc from the .vmx** (it contains
+the password). `tools\vnc_ctl.py` and `tools\vnc_shot.py` let you drive / see the VM over VNC before Tools are installed.
 
-## Pièges connus
+## Known pitfalls
 
-- Le CD des VMware Tools de Workstation 26 contient `setup.exe` (plus de `setup64.exe`).
-- VM chiffrées (souvent les Windows 11 avec vTPM) : vmrun exige `-vp` → `vmws-mcp set-vm-password "<VM>"`.
-- `captureScreen` et toutes les opérations invitées exigent des VMware Tools en marche.
-- VNC de VMware avec un invité AZERTY : `RemoteDisplay.vnc.keyMap = "fr"` ne suffit pas, les chiffres et `/ . + > ? %`
-  doivent être envoyés avec Maj (géré par `vnc_ctl.py`).
-- Un mot de passe invité très court est masqué partout où il apparaît dans les sorties (`***`).
+- The VMware Tools disc shipped with Workstation 26 contains `setup.exe` (no more `setup64.exe`).
+- Encrypted VMs: vmrun requires `-vp` → `vmws-mcp set-vm-password "<VM>"`.
+- `captureScreen` and every guest operation require VMware Tools to be running.
+- VMware VNC with an AZERTY guest: `RemoteDisplay.vnc.keyMap = "fr"` is not enough; digits and `/ . + > ? %` must be
+  sent with Shift (handled by `vnc_ctl.py`).
+- A very short guest password gets masked everywhere it appears in outputs (`***`).
 
 ## Tests
 
 ```powershell
-.venv\Scripts\python -m pytest          # sans VM, vmrun simulé
-.venv\Scripts\python -m pytest -m live  # sur une vraie VM
+.venv\Scripts\python -m pytest          # no VM, vmrun is simulated
+.venv\Scripts\python -m pytest -m live  # against a real VM
 ```
 
-## Licence
+## License
 
 MIT
