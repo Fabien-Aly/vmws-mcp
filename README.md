@@ -46,7 +46,8 @@ No VM deletion, no shared folders, no port forwarding: deliberately left out.
   once it has run, and its local copy is removed right after upload.
 - **vmrun without a shell**: argument lists, values starting with `-` rejected, bounded timeouts.
 - **Protected VMs** (`protected = true`): snapshot revert and delete are refused.
-- **Encrypted VMs** (often Windows 11 with a vTPM) are supported via `vmws-mcp set-vm-password`.
+- **Encrypted VMs** (often Windows 11 with a vTPM): the password Workstation stored itself in Credential Manager
+  (`VMware Encrypted VM: <vmx>`) is used automatically; otherwise set it with `vmws-mcp set-vm-password`.
 - Known limit: `vmrun` takes the guest password as an argument (`-gp`), so other programs on the host can see it while
   the call runs. This is a vmrun constraint.
 
@@ -116,7 +117,8 @@ the password). `tools\vnc_ctl.py` and `tools\vnc_shot.py` let you drive / see th
 ## Known pitfalls
 
 - The VMware Tools disc shipped with Workstation 26 contains `setup.exe` (no more `setup64.exe`).
-- Encrypted VMs: vmrun requires `-vp` → `vmws-mcp set-vm-password "<VM>"`.
+- Encrypted VMs: vmrun requires `-vp`. Workstation stores that password as UTF-8 bytes, which `keyring` reads as UTF-16:
+  vmws re-decodes it.
 - `captureScreen` and every guest operation require VMware Tools to be running.
 - VMware VNC with an AZERTY guest: `RemoteDisplay.vnc.keyMap = "fr"` is not enough; digits and `/ . + > ? %` must be
   sent with Shift (handled by `vnc_ctl.py`).

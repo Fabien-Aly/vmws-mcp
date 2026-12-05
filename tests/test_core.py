@@ -228,3 +228,16 @@ def test_vmrun_command_line(monkeypatch, tmp_path):
                                                           vm_password="diskpw"))
     assert seen["cmd"][1:9] == ("-T", "ws", "-vp", "diskpw", "-gu", "u", "-gp", "guestpw")
     assert "guestpw" not in str(e.value) and "diskpw" not in str(e.value)
+
+
+def test_workstation_stored_vm_password(tmp_path, fake_keyring, monkeypatch):
+    vmx = make_vm(tmp_path, "Auto", "windows11-64")
+    vmx.write_text(vmx.read_text() + 'encryption.keySafe = "vmware:key/..."\n')
+    vm = inventory.VM("Auto", vmx)
+
+    class Cred:  # octets UTF-8 lus comme de l'UTF-16 par keyring
+        password = "pw-range-par-workstation".encode("utf-8").decode("utf-16-le")
+
+    monkeypatch.setattr(vault.keyring, "get_credential",
+                        lambda target, user: Cred() if target == f"VMware Encrypted VM: {vmx}" else None)
+    assert server._vp(vm) == "pw-range-par-workstation"

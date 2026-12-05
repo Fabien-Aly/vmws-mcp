@@ -44,8 +44,24 @@ def set_vm_password(vm_name: str, password: str) -> None:
     keyring.set_password(VMPW_SERVICE, vm_name.casefold(), password)
 
 
-def get_vm_password(vm_name: str) -> str:
+WORKSTATION_TARGET = "VMware Encrypted VM: {vmx}"
+
+
+def _workstation_blob(decoded: str) -> str:
+    """Workstation range le mot de passe en octets UTF-8 ; keyring les lit comme de l'UTF-16."""
+    try:
+        return decoded.encode("utf-16-le", "surrogatepass").decode("utf-8").rstrip("\0")
+    except UnicodeDecodeError:
+        return decoded
+
+
+def get_vm_password(vm_name: str, vmx: str | None = None) -> str:
+    """Mot de passe de chiffrement : celui enregistré via vmws, sinon celui que Workstation a rangé
+    lui-même dans le Gestionnaire d'identification à la création de la VM (« VMware Encrypted VM: <vmx> »)."""
     pw = keyring.get_password(VMPW_SERVICE, vm_name.casefold())
+    if pw is None and vmx:
+        cred = keyring.get_credential(WORKSTATION_TARGET.format(vmx=vmx), None)
+        pw = _workstation_blob(cred.password) if cred else None
     if pw is None:
         raise ValueError(
             f"La VM « {vm_name} » est chiffrée. L'utilisateur doit enregistrer son mot de passe de chiffrement : "

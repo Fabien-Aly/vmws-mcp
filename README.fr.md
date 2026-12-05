@@ -39,7 +39,8 @@ Pas de suppression de VM, pas de dossiers partagés, pas de redirection de ports
   Le script envoyé dans la VM s'efface dès qu'il a tourné, et sa copie locale aussitôt après l'envoi.
 - **vmrun sans shell** : liste d'arguments, valeurs commençant par `-` refusées, délais bornés.
 - **VM protégées** (`protected = true`) : retour ou suppression de snapshot refusés.
-- **VM chiffrées** (souvent les Windows 11 avec vTPM) : gérées via `vmws-mcp set-vm-password`.
+- **VM chiffrées** (souvent les Windows 11 avec vTPM) : le mot de passe que Workstation a rangé lui-même dans le
+  Gestionnaire d'identification (`VMware Encrypted VM: <vmx>`) est utilisé automatiquement ; sinon `vmws-mcp set-vm-password`.
 - Limite connue : `vmrun` reçoit le mot de passe invité en argument (`-gp`), donc visible des autres
   programmes de l'hôte pendant l'appel. C'est une contrainte de vmrun lui-même.
 
@@ -110,7 +111,8 @@ avant l'installation des Tools.
 ## Pièges connus
 
 - Le CD des VMware Tools de Workstation 26 contient `setup.exe` (plus de `setup64.exe`).
-- VM chiffrées (souvent les Windows 11 avec vTPM) : vmrun exige `-vp` → `vmws-mcp set-vm-password "<VM>"`.
+- VM chiffrées : vmrun exige `-vp`. Workstation range ce mot de passe en octets UTF-8, que `keyring` lit comme de
+  l'UTF-16 : vmws le redécode.
 - `captureScreen` et toutes les opérations invitées exigent des VMware Tools en marche.
 - VNC de VMware avec un invité AZERTY : `RemoteDisplay.vnc.keyMap = "fr"` ne suffit pas, les chiffres et `/ . + > ? %`
   doivent être envoyés avec Maj (géré par `vnc_ctl.py`).

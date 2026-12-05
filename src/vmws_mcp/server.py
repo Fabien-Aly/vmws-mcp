@@ -74,7 +74,7 @@ def _creds(cfg: Config, vm: VM, user: str | None) -> tuple[str, str]:
 
 def _vp(vm: VM) -> str | None:
     """Mot de passe de chiffrement de la VM (option -vp de vmrun), si elle est chiffrée."""
-    return get_vm_password(vm.name) if vm.encrypted else None
+    return get_vm_password(vm.name, str(vm.vmx)) if vm.encrypted else None
 
 
 def _try_creds(cfg: Config, vm: VM, user: str | None) -> tuple[str | None, str | None]:
