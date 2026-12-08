@@ -8,10 +8,11 @@ from pathlib import Path
 import pytest
 
 from vmws_mcp import guest, inventory, server, vault
-from vmws_mcp.config import Config, VMSettings, load_config
+from vmws_mcp.config import Config, VMSettings, load_config, remove_vm_section
 from vmws_mcp.vmrun import VmrunResult, check_arg
 
 SECRETS = {"DSRM": "S3cr3t!x"}
+REAL_DEFAULT_VM_DIR = inventory.default_vm_dir  # avant le remplacement par no_real_vm_dir
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +21,20 @@ def fake_keyring(monkeypatch):
     store.update({(vault.SECRET_SERVICE, k): v for k, v in SECRETS.items()})
     monkeypatch.setattr(vault.keyring, "get_password", lambda s, k: store.get((s, k)))
     monkeypatch.setattr(vault.keyring, "set_password", lambda s, k, v: store.__setitem__((s, k), v))
+
+    def delete(s, k):
+        if store.pop((s, k), None) is None:
+            raise vault.keyring.errors.PasswordDeleteError(k)
+
+    monkeypatch.setattr(vault.keyring, "delete_password", delete)
     return store
+
+
+@pytest.fixture(autouse=True)
+def no_real_vm_dir(tmp_path, monkeypatch):
+    """Les tests ne doivent jamais voir les vraies VM du dossier de Workstation."""
+    monkeypatch.setattr(inventory, "default_vm_dir", lambda prefs=None: tmp_path / "aucun-dossier")
+    monkeypatch.setenv("VMWS_CONFIG", str(tmp_path / "isole" / "config.toml"))
 
 
 @pytest.fixture
@@ -215,11 +229,12 @@ def test_vmrun_command_line(monkeypatch, tmp_path):
 
     class Proc:
         returncode, pid = 1, 0
-        async def communicate(self):
-            return b"Error: bad guestpw diskpw", b""
+        async def wait(self):
+            return self.returncode
 
     async def fake_exec(*cmd, **kw):
         seen["cmd"] = cmd
+        kw["stdout"].write(b"Error: bad guestpw diskpw")  # sortie écrite dans le fichier, pas un tube
         return Proc()
 
     monkeypatch.setattr(vr.asyncio, "create_subprocess_exec", fake_exec)
@@ -241,3 +256,184 @@ def test_workstation_stored_vm_password(tmp_path, fake_keyring, monkeypatch):
     monkeypatch.setattr(vault.keyring, "get_credential",
                         lambda target, user: Cred() if target == f"VMware Encrypted VM: {vmx}" else None)
     assert server._vp(vm) == "pw-range-par-workstation"
+
+
+# ─── suppression de VM ───
+
+def test_remove_vm_section(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('exchange_dir = "x"\n\n[vms."A"]\nuser = "root"\n\n[vms."B b"]\nuser = "Administrateur"\n'
+                 'protected = true\n\n[vms."C"]\nuser = "vmws"\n', encoding="utf-8")
+    assert remove_vm_section("b\xa0B", p)
+    assert p.read_text(encoding="utf-8") == 'exchange_dir = "x"\n\n[vms."A"]\nuser = "root"\n\n[vms."C"]\nuser = "vmws"\n'
+    assert not remove_vm_section("absente", p)
+
+
+def test_forget_inventory(tmp_path):
+    inv = tmp_path / "inventory.vmls"
+    gone, kept = "E:\\VM\\Serveur\xa02025\\S.vmx", "E:\\VM\\Autre\\A.vmx"
+    inv.write_bytes((
+        '.encoding = "windows-1252"\n'
+        f'vmlist1.config = "{kept}"\nvmlist1.DisplayName = "Autre"\n'
+        f'vmlist2.config = "{gone}"\nvmlist2.DisplayName = "Serveur"\nvmlist2.UUID = "56 4d"\n'
+        f'index0.id = "{gone}"\nindex0.field.count = "1"\n'
+        f'index1.id = "{kept}"\nindex1.field.count = "1"\n'
+        'index.count = "2"\n').replace("\n", "\r\n").encode("cp1252"))
+    assert inventory.forget(Path(gone.upper()), inv)
+    text = inv.read_bytes().decode("cp1252")
+    assert 'vmlist2.config = ""\r\n' in text and "Serveur" not in text and "vmlist2.UUID" not in text
+    assert f'index0.id = "{kept}"' in text and "index1." not in text and 'index.count = "1"' in text
+    assert (tmp_path / "inventory.vmls.bak").read_bytes().decode("cp1252").count("Serveur") == 3
+    assert not inventory.forget(Path(gone), inv)
+
+
+def test_linked_clones(tmp_path, cfg):
+    make_vm(cfg.clone_dir, "Parent", "windows11-64")
+    child = make_vm(cfg.clone_dir, "Enfant", "windows11-64")
+    # disque sparse : en-tête binaire, descripteur intégré, puis les données (fichier > 64 Ko)
+    (child.parent / "Enfant-cl1.vmdk").write_bytes(
+        b"KDMV" + b"\0" * 508 + b'createType="monolithicSparse"\nparentFileNameHint="..\\Parent\\Parent.vmdk"\n'
+        + b"\0" * 200_000)
+    make_vm(cfg.clone_dir, "Seule", "debian13-64")
+    none = tmp_path / "absent.vmls"
+    parent = inventory.resolve(cfg, "Parent", none)
+    assert [v.name for v in inventory.linked_clones(cfg, parent, none)] == ["Enfant"]
+    assert inventory.linked_clones(cfg, inventory.resolve(cfg, "Seule", none), none) == []
+
+
+class FakeDelete:
+    def __init__(self, running=""):
+        self.running, self.calls = running, []
+
+    async def run(self, command, *args, **kw):
+        self.calls.append(command)
+        if command == "list":
+            return VmrunResult(0, f"Total running VMs: 1\n{self.running}")
+        if command == "deleteVM":
+            import shutil
+            shutil.rmtree(Path(args[0]).parent)
+        return VmrunResult(0, "")
+
+
+@pytest.fixture
+def deleting(tmp_path, cfg, monkeypatch):
+    fake = FakeDelete()
+    conf = tmp_path / "config.toml"
+    conf.write_text('[vms."Jetable"]\nuser = "root"\n', encoding="utf-8")
+    monkeypatch.setenv("VMWS_CONFIG", str(conf))
+    monkeypatch.setattr(server, "_vmrun", lambda: fake)
+    monkeypatch.setattr(server, "load_config", lambda: cfg)
+    monkeypatch.setattr(server, "linked_clones", lambda c, v: [])
+    monkeypatch.setattr(server, "forget", lambda vmx: True)
+    monkeypatch.setattr(server, "_workstation_open", lambda: False)
+    return fake, conf
+
+
+def test_vm_delete(deleting, cfg, fake_keyring):
+    fake, conf = deleting
+    vmx = make_vm(cfg.clone_dir, "Jetable", "debian13-64")
+    fake_keyring[(vault.CRED_SERVICE, "jetable|root")] = "pw"
+    fake_keyring[(vault.CRED_SERVICE, "*|root")] = "commun"
+    with pytest.raises(Exception, match="exactement"):
+        asyncio.run(server.vm_delete("Jetable", "jetable"))
+    fake.running = str(vmx)
+    with pytest.raises(Exception, match="allumée"):
+        asyncio.run(server.vm_delete("Jetable", "Jetable"))
+    fake.running = ""
+    out = asyncio.run(server.vm_delete("Jetable", "Jetable"))
+    assert not vmx.parent.exists() and "supprimée" in out and "deleteVM" in fake.calls
+    assert (vault.CRED_SERVICE, "jetable|root") not in fake_keyring
+    assert fake_keyring[(vault.CRED_SERVICE, "*|root")] == "commun"  # le mot de passe commun reste
+    assert "Jetable" not in conf.read_text(encoding="utf-8")
+
+
+def test_vm_delete_refuses_protected_and_linked(deleting, cfg, monkeypatch):
+    fake, _ = deleting
+    make_vm(cfg.clone_dir, "MaVM", "windows11-64")
+    with pytest.raises(Exception, match="protégée"):
+        asyncio.run(server.vm_delete("MaVM", "MaVM"))
+    make_vm(cfg.clone_dir, "Parent", "windows11-64")
+    monkeypatch.setattr(server, "linked_clones", lambda c, v: [inventory.VM("Enfant", Path("e.vmx"))])
+    with pytest.raises(Exception, match="Enfant"):
+        asyncio.run(server.vm_delete("Parent", "Parent"))
+    assert "deleteVM" not in fake.calls
+    monkeypatch.setattr(server, "linked_clones", lambda c, v: [])
+    import os
+    import shutil
+    vmx = make_vm(cfg.clone_dir, "Ouverte", "debian13-64")
+    lck = vmx.with_name(vmx.name + ".lck")
+    lck.mkdir()
+    (lck / "M1.lck").write_bytes(b"uuid=1b 999999-1(vmware.exe) 1 X")  # verrou périmé : processus mort
+    assert server._lock_owners(vmx) == []
+    (lck / "M2.lck").write_bytes(f"uuid=1b {os.getpid()}-1(vmware.exe) 1 X".encode())  # verrou vivant
+    assert server._lock_owners(vmx) == ["vmware.exe"]
+    monkeypatch.setattr(server, "_close_tab", lambda name: False)
+    with pytest.raises(Exception, match="onglet"):
+        asyncio.run(server.vm_delete("Ouverte", "Ouverte"))
+    assert "deleteVM" not in fake.calls
+    monkeypatch.setattr(server, "_close_tab", lambda name: shutil.rmtree(lck) or True)
+    assert "supprimée" in asyncio.run(server.vm_delete("Ouverte", "Ouverte"))
+
+
+# ─── réseau et dossier des VM de Workstation ───
+
+def test_default_vm_dir_scanned(tmp_path, cfg):
+    ws = tmp_path / "ws vms"
+    make_vm(ws, "ParScript", "debian13-64")
+    prefs = tmp_path / "preferences.ini"
+    prefs.write_bytes(f'.encoding = "UTF-8"\r\nprefvmx.defaultVMPath = "{ws}"\r\n'.encode())
+    assert REAL_DEFAULT_VM_DIR(prefs) == ws
+    assert REAL_DEFAULT_VM_DIR(tmp_path / "absent.ini").name == "Virtual Machines"
+    vms = inventory.known_vms(cfg, tmp_path / "absent.vmls", vm_dir=ws)
+    assert [v.name for v in vms] == ["ParScript"]
+
+
+def test_set_network(tmp_path):
+    vmx = tmp_path / "v.vmx"
+    vmx.write_bytes(b'.encoding = "UTF-8"\r\nethernet0.present = "TRUE"\r\n'
+                    b'ethernet0.connectionType = "nat"\r\nethernet0.virtualDev = "vmxnet3"\r\n')
+    assert inventory.set_network(vmx, "VMnet2") == ("nat", "VMnet2")
+    text = vmx.read_bytes()
+    assert b'ethernet0.connectionType = "custom"\r\nethernet0.vnet = "VMnet2"\r\n' in text
+    assert b"\n" not in text.replace(b"\r\n", b"")  # fins de ligne CRLF conservées
+    assert inventory.set_network(vmx, "vmnet1") == ("VMnet2", "hostonly")
+    text = vmx.read_bytes()
+    assert b"vnet" not in text and text.count(b"connectionType") == 1 and b'"hostonly"' in text
+    with pytest.raises(ValueError, match="pas de carte"):
+        inventory.set_network(vmx, "nat", adapter=1)
+    with pytest.raises(ValueError, match="inconnu"):
+        inventory.set_network(vmx, "wifi")
+    with pytest.raises(ValueError, match="VMnet19"):
+        inventory.set_network(vmx, "VMnet42")
+
+
+def test_vm_set_network_refuses_running_and_protected(deleting, cfg):
+    fake, _ = deleting
+    vmx = make_vm(cfg.clone_dir, "Reseau", "debian13-64")
+    with vmx.open("ab") as f:
+        f.write(b'ethernet0.present = "TRUE"\nethernet0.connectionType = "nat"\n')
+    fake.running = str(vmx)
+    with pytest.raises(Exception, match="allumée"):
+        asyncio.run(server.vm_set_network("Reseau", "bridged"))
+    fake.running = ""
+    assert "nat → bridged" in asyncio.run(server.vm_set_network("Reseau", "bridged"))
+    make_vm(cfg.clone_dir, "MaVM", "windows11-64")
+    with pytest.raises(Exception, match="protégée"):
+        asyncio.run(server.vm_set_network("MaVM", "nat"))
+
+
+def test_pending_forget_after_workstation_closes(deleting, cfg, monkeypatch):
+    fake, _ = deleting
+    vmx = make_vm(cfg.clone_dir, "Tardive", "debian13-64")
+    monkeypatch.setattr(server, "_workstation_open", lambda: True)
+    out = asyncio.run(server.vm_delete("Tardive", "Tardive"))
+    assert "une fois Workstation fermé" in out
+    pending = server._pending_file()
+    assert pending.read_text(encoding="utf-8").strip() == str(vmx)
+    forgotten = []
+    monkeypatch.setattr(server, "forget", lambda v: forgotten.append(v) or True)
+    server._flush_pending_forget()  # Workstation encore ouvert : rien
+    assert forgotten == [] and pending.exists()
+    monkeypatch.setattr(server, "_workstation_open", lambda: False)
+    server._flush_pending_forget()
+    assert forgotten == [vmx] and not pending.exists()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import tempfile
 import winreg
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,18 +78,24 @@ class VMRun:
             cmd += ["-gu", user, "-gp", password or ""]
         cmd += [command, *args]
         hide = [*(hide or []), *(p for p in (password, vm_password) if p)]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-        except asyncio.TimeoutError:
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-            await proc.wait()
-            raise
+        # Sortie dans un fichier, pas un tube : `vmrun start` lance l'interface Workstation, qui hérite
+        # du tube et le garderait ouvert jusqu'à sa fermeture (communicate() bloquait alors 120 s).
+        with tempfile.TemporaryFile() as out_file:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=out_file,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout)
+            except asyncio.TimeoutError:
+                # Uniquement vmrun : jamais /T, qui tuerait aussi l'interface Workstation qu'il a lancée.
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/F"], capture_output=True)
+                await proc.wait()
+                raise
+            out_file.seek(0)
+            out = out_file.read()
         text = redact(_decode(out).strip(), hide)
         if check and proc.returncode != 0:
             raise VmrunError(f"vmrun {command} a échoué : {text or f'code {proc.returncode}'}")

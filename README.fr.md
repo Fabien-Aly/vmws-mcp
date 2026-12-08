@@ -5,7 +5,7 @@
 Serveur MCP minimal et prudent pour **VMware Workstation Pro** sous Windows, basé sur `vmrun`
 (aucun service vmrest à lancer), pensé pour qu'un agent IA administre des VM sans jamais voir un mot de passe.
 
-## Outils (17)
+## Outils (20)
 
 | # | Outil | Rôle | Risque |
 |---|---|---|---|
@@ -26,19 +26,30 @@ Serveur MCP minimal et prudent pour **VMware Workstation Pro** sous Windows, bas
 | 15 | `vm_screenshot` | capture d'écran (image renvoyée à l'agent) | lecture |
 | + | `guest_exec` | script PowerShell (Windows) ou bash (Linux) dans la VM, avec sortie et code de retour | **destructif** |
 | + | `guest_job` | suivre une tâche longue lancée en arrière-plan | lecture |
+| + | `vm_delete` | supprimer une VM et tous ses fichiers, puis nettoyer la bibliothèque Workstation, ses mots de passe et sa section de `config.toml` | **destructif** |
+| + | `vm_set_network` | brancher une carte réseau d'une VM éteinte sur nat, bridged, hostonly ou VMnetN | modif |
+| + | `vm_register` | inscrire dans la bibliothèque Workstation une VM créée par script (sans la démarrer) | modif |
 
-Pas de suppression de VM, pas de dossiers partagés, pas de redirection de ports : volontairement absents.
+Pas de dossiers partagés, pas de redirection de ports : volontairement absents.
 
 ## Garde-fous
 
-- **VM désignées par leur nom** : seules les VM de l'inventaire Workstation et de `clone_dir` sont accessibles,
+- **VM désignées par leur nom** : seules les VM de l'inventaire Workstation, de `clone_dir` et du dossier des VM
+  de Workstation (Préférences > Espace de travail) sont accessibles,
   jamais un chemin `.vmx` arbitraire.
 - **Fichiers de l'hôte** : uniquement dans le dossier d'échange (`exchange_dir`), chemins relatifs, sans `..`.
 - **Mots de passe** : dans le Gestionnaire d'identification Windows, saisis par l'utilisateur (`set-credential`,
   `set-secret`), jamais par l'agent. Les scripts utilisent `{{secret:NOM}}` ; toute sortie est masquée (`***`).
   Le script envoyé dans la VM s'efface dès qu'il a tourné, et sa copie locale aussitôt après l'envoi.
 - **vmrun sans shell** : liste d'arguments, valeurs commençant par `-` refusées, délais bornés.
-- **VM protégées** (`protected = true`) : retour ou suppression de snapshot refusés.
+- **VM protégées** (`protected = true`) : retour ou suppression de snapshot, et suppression de la VM, refusés.
+- **Suppression de VM** (`vm_delete`) : `confirm` doit reprendre le nom exact de la VM (l'agent demande d'abord à
+  l'utilisateur) ; refusée si la VM est allumée, si son disque manque (disque débranché) ou si un clone lié en dépend
+  (VMware ne le vérifie pas lui-même). Après `vmrun deleteVM`, le dossier est contrôlé et tout fichier restant est
+  signalé. Si la VM est ouverte dans un onglet de Workstation (verrou `.vmx.lck` d'un processus vivant), l'outil
+  ferme cet onglet lui-même (UI Automation + clic envoyé par message Windows, sans souris ni clavier). L'entrée de
+  la bibliothèque n'est retirée que Workstation fermé (il réécrirait le fichier en quittant) : s'il est ouvert, la
+  VM est notée et retirée au premier appel d'un outil après sa fermeture ; une copie `.vmls.bak` est gardée.
 - **VM chiffrées** (souvent les Windows 11 avec vTPM) : le mot de passe que Workstation a rangé lui-même dans le
   Gestionnaire d'identification (`VMware Encrypted VM: <vmx>`) est utilisé automatiquement ; sinon `vmws-mcp set-vm-password`.
 - Limite connue : `vmrun` reçoit le mot de passe invité en argument (`-gp`), donc visible des autres
@@ -67,6 +78,7 @@ Enregistrer les mots de passe invités (saisie masquée) :
 .venv\Scripts\vmws-mcp set-credential "*" Administrateur    # valable pour toutes les VM
 .venv\Scripts\vmws-mcp set-vm-password "MaVM"              # seulement pour une VM chiffrée
 .venv\Scripts\vmws-mcp set-secret DSRM_PASSWORD            # utilisable dans les scripts : {{secret:DSRM_PASSWORD}}
+.venv\Scripts\vmws-mcp delete-secret DSRM_PASSWORD         # une fois le lab démonté
 ```
 
 Configuration facultative `%USERPROFILE%\.vmws-mcp\config.toml` :
@@ -92,21 +104,22 @@ claude mcp add vmws --scope user -- "<chemin du clone>\.venv\Scripts\vmws-mcp.ex
 Le skill `skills/vmws-admin/SKILL.md` (règles et recettes AD, jonction au domaine, Linux) se copie dans
 `%USERPROFILE%\.claude\skills\vmws-admin\`.
 
-## Créer une VM Windows 11 de lab (sans clic)
+## Créer des VM de lab (sans clic)
 
-`tools/new_win11_vm.py` prépare une VM Windows 11 fr-FR à installation automatique : contournement TPM / Secure Boot
-(une vTPM imposerait le chiffrement de la VM, impossible à créer en ligne de commande), compte Administrateur activé,
-VMware Tools installés à la première ouverture de session, mot de passe aléatoire rangé directement dans le coffre.
+Scripts de `tools/` (`uv pip install -e ".[tools]"`, puis `.venv\Scripts\python tools\<script>`). Ils trouvent
+Workstation tout seuls (registre ou `VMRUN_PATH`) et créent les VM dans le dossier réglé dans ses préférences
+(sinon `Documents\Virtual Machines`, ou `--dir`). Les VM sont en fr-FR, clavier AZERTY.
 
-```powershell
-uv pip install -e ".[tools]"
-.venv\Scripts\python tools\new_win11_vm.py W11-LAB --iso C:\ISO\Win11_fr-fr.iso
-```
+| Script | Rôle |
+|---|---|
+| `new_win11_vm.py <NOM> --iso <Win11.iso> --start` | Windows 11 sans TPM, Administrateur activé, VMware Tools installés, `--computer-name` ; `--server standard/datacenter [--core]` pour Windows Server |
+| `new_debian_vm.py <NOM> --iso <netinst.iso> --start` | Debian sans bureau (preseed), SSH, open-vm-tools, `--user`, `--net`, `--net2` |
+| `new_empty_vm.py <NOM> --os win11/debian --net vmnet1` | VM vide UEFI qui démarre en PXE (cible FOG/WDS) |
+| `vmnet_dhcp.py status / off vmnet8 / on vmnet8` | coupe ou rétablit le DHCP VMware d'un réseau (fenêtre UAC), avec sauvegarde |
+| `finish_vm.py <NOM>` | VM arrêtée : débranche les CD, supprime les ISO `vmws-*.iso` (mot de passe), retire VNC |
+| `vnc_shot.py`, `vnc_ctl.py`, `vnc_space.py` | voir et piloter la VM par VNC avant les VMware Tools (invité en AZERTY) |
 
-Puis : démarrer la VM, lancer `tools\vnc_space.py 5971 25` (appuie sur Espace au « Press any key to boot from CD »),
-attendre `guest_tools_state` = `running`, et **retirer du .vmx l'accès VNC et l'ISO `vmws-unattend.iso`**
-(elle contient le mot de passe). `tools\vnc_ctl.py` et `tools\vnc_shot.py` permettent de piloter / voir la VM par VNC
-avant l'installation des Tools.
+Le mot de passe des comptes est rangé directement dans le coffre (enregistré avant par l'utilisateur, sinon généré).
 
 ## Pièges connus
 

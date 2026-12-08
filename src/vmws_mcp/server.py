@@ -1,10 +1,11 @@
-"""Serveur MCP vmws : 15 commandes vmrun + exécution de scripts dans la VM (guest_exec / guest_job)."""
+"""Serveur MCP vmws : 18 commandes vmrun + exécution de scripts dans la VM (guest_exec / guest_job)."""
 
 from __future__ import annotations
 
 import asyncio
 import functools
 import re
+import subprocess
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -13,9 +14,10 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from .config import Config, load_config
+from . import vault
+from .config import Config, config_path, load_config, remove_vm_section
 from .guest import GuestRunner, Job
-from .inventory import VM, known_vms, resolve
+from .inventory import VM, forget, known_vms, linked_clones, read_inventory, resolve, set_network
 from .vault import get_guest_password, get_vm_password
 from .vmrun import VMRun, VmrunError, check_arg
 
@@ -28,6 +30,7 @@ INSTRUCTIONS = """Pilote les VM VMware Workstation Pro de cet ordinateur.
 - Ne mets jamais de mot de passe en clair dans un script : écris {{secret:NOM}} ; l'utilisateur
   enregistre la valeur avec `vmws-mcp set-secret NOM`. Les mots de passe invités sont déjà enregistrés.
 - Les fichiers de l'hôte ne s'échangent que via le dossier d'échange (chemins relatifs à ce dossier).
+- vm_delete efface une VM sans retour possible : seulement après l'accord explicite de l'utilisateur pour cette VM.
 """
 
 mcp = MCPServer("vmws", instructions=INSTRUCTIONS)
@@ -59,6 +62,7 @@ def _vmrun() -> VMRun:
 
 
 def _ctx(vm_name: str) -> tuple[Config, VM]:
+    _flush_pending_forget()
     cfg = load_config()
     return cfg, resolve(cfg, vm_name)
 
@@ -107,6 +111,7 @@ async def _plain(command: str, vm_name: str, *args: str, timeout: float = 300) -
 @tool(READ)
 async def vm_list() -> str:
     """Liste les VM connues (inventaire Workstation + dossier des clones) avec leur état."""
+    _flush_pending_forget()
     cfg = load_config()
     running = (await _vmrun().run("list")).output.splitlines()[1:]
     running_set = {r.strip().casefold() for r in running}
@@ -192,6 +197,157 @@ async def vm_clone(vm: str, new_name: str, linked: bool = False, snapshot: str |
         args.append(f"-snapshot={check_arg(snapshot, 'Nom de snapshot')}")
     out = (await _vmrun().run("clone", *args, timeout=7200, vm_password=_vp(v))).output
     return f"{out or 'OK'}\nClone créé : {new_name} ({dest})"
+
+
+COMMON_USERS = ("Administrateur", "Administrator", "root", "vmws")
+
+
+def _workstation_open() -> bool:
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq vmware.exe", "/NH"], capture_output=True,
+                         text=True, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    return "vmware.exe" in out.casefold()
+
+
+def _pending_file() -> Path:
+    """VM supprimées pendant que Workstation était ouvert : à retirer de sa bibliothèque plus tard."""
+    p = config_path().with_name("bibliotheque-a-nettoyer.txt")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _flush_pending_forget() -> None:
+    """Workstation fermé : retire de la bibliothèque les VM supprimées entre-temps (jamais une VM dont le
+    .vmx existe : seulement celles que vm_delete a effacées, pas celles d'un disque débranché)."""
+    p = _pending_file()
+    if not p.is_file() or _workstation_open():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        vmx = Path(line.strip())
+        if line.strip() and Path(vmx.anchor).exists() and not vmx.exists():
+            forget(vmx)
+    p.unlink()
+
+
+def _pid_alive(pid: int) -> bool:
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+                         creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    return f" {pid} " in out
+
+
+def _lock_owners(vmx: Path) -> list[str]:
+    """Processus encore vivants qui verrouillent la VM (`<vmx>.lck\\M*.lck`). Un verrou périmé ne compte pas."""
+    owners = []
+    for f in vmx.with_name(vmx.name + ".lck").glob("*.lck"):
+        try:
+            m = re.search(rb"\s(\d+)-\d+\(([\w.-]+)\)", f.read_bytes())
+        except OSError:
+            continue
+        if m and _pid_alive(int(m.group(1))):
+            owners.append(m.group(2).decode("ascii", "replace"))
+    return owners
+
+
+def _close_tab(name: str) -> bool:
+    """Ferme l'onglet Workstation de la VM (éteinte) sans souris ni clavier : voir close_tab.ps1."""
+    script = Path(__file__).with_name("close_tab.ps1")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(script), "-Name", name], capture_output=True, timeout=60,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    if r.returncode == 0:
+        time.sleep(1)  # le temps que Workstation relâche le verrou
+    return r.returncode == 0
+
+
+@tool(DANGER)
+async def vm_delete(vm: str, confirm: str) -> str:
+    """Supprime DÉFINITIVEMENT une VM et tous ses fichiers (ni corbeille, ni retour possible).
+
+    À n'appeler qu'après l'accord explicite de l'utilisateur pour CETTE VM : confirm doit reprendre
+    exactement son nom affiché. Refusé si la VM est protégée, allumée (vm_stop d'abord), introuvable
+    (disque débranché ?) ou si un clone lié en dépend. Nettoie ensuite la bibliothèque Workstation,
+    les mots de passe de la VM dans le coffre et sa section de config.toml.
+    """
+    cfg, v = _ctx(vm)
+    if confirm.strip() != v.name:
+        raise ValueError(f"Confirmation refusée : confirm doit valoir exactement « {v.name} »")
+    _guard_protected(cfg, v, "suppression de VM")
+    if str(v.vmx).casefold() in (await _vmrun().run("list")).output.casefold():
+        raise RuntimeError(f"« {v.name} » est allumée : l'arrêter d'abord (vm_stop)")
+    if _lock_owners(v.vmx):  # ouverte dans un onglet de Workstation : vmrun refuserait (« Autorisations insuffisantes »)
+        if not await asyncio.to_thread(_close_tab, v.name) or _lock_owners(v.vmx):
+            raise RuntimeError(f"« {v.name} » est ouverte dans Workstation et son onglet n'a pas pu être fermé : "
+                               "fermer l'onglet à la main, puis recommencer.")
+    if deps := linked_clones(cfg, v):
+        raise RuntimeError(f"Clones liés qui dépendent de « {v.name} » : {', '.join(d.name for d in deps)}. "
+                           "Les supprimer d'abord.")
+    vp = _vp(v)
+    await _vmrun().run("deleteVM", str(v.vmx), timeout=1800, vm_password=vp)
+    if not Path(v.vmx.anchor).exists():
+        raise RuntimeError(f"Le disque {v.vmx.anchor} a disparu pendant la suppression : rien n'est vérifié. "
+                           "Le rebrancher, lancer chkdsk, puis recommencer.")
+    if v.vmx.exists():
+        raise RuntimeError(f"vmrun n'a pas renvoyé d'erreur mais {v.vmx} existe encore")
+    report = [f"VM « {v.name} » supprimée ({v.vmx.parent})."]
+    left = sorted(p.name for p in v.vmx.parent.iterdir()) if v.vmx.parent.is_dir() else []
+    if left:
+        report.append(f"Restent dans le dossier (non supprimés, à vérifier) : {', '.join(left)}")
+    if _workstation_open():
+        with _pending_file().open("a", encoding="utf-8") as f:
+            f.write(f"{v.vmx}\n")
+        report.append("Workstation est ouvert : la VM sera retirée de sa bibliothèque au premier appel d'un outil "
+                      "vmws une fois Workstation fermé (ou à la main : clic droit > Supprimer).")
+    elif forget(v.vmx):
+        report.append("Retirée de la bibliothèque Workstation.")
+    users = [cfg.vm(v.name).user or "", *COMMON_USERS]
+    n = vault.forget_vm(v.name, users)
+    report.append(f"Coffre : {n} mot(s) de passe propre(s) à la VM effacé(s).")
+    if remove_vm_section(v.name):
+        report.append("Section retirée de config.toml.")
+    return "\n".join(report)
+
+
+async def _is_running(vm: VM) -> bool:
+    return str(vm.vmx).casefold() in (await _vmrun().run("list")).output.casefold()
+
+
+@tool(CHANGE)
+async def vm_set_network(vm: str, network: str, adapter: int = 0) -> str:
+    """Change le réseau d'une carte de la VM : nat, bridged, hostonly ou VMnetN (ex. VMnet2).
+
+    La VM doit être éteinte (vm_stop d'abord). adapter = numéro de carte (0 = la première).
+    Effet au prochain démarrage ; dans la VM, renouveler ensuite l'adresse IP si besoin."""
+    cfg, v = _ctx(vm)
+    _guard_protected(cfg, v, "changement de réseau")
+    if await _is_running(v):
+        raise RuntimeError(f"« {v.name} » est allumée : l'arrêter d'abord (vm_stop)")
+    old, new = set_network(v.vmx, network, adapter)
+    return f"« {v.name} », carte ethernet{adapter} : {old} → {new}."
+
+
+def _in_library(vmx: Path) -> bool:
+    return any(str(e.vmx).casefold() == str(vmx).casefold() for e in read_inventory())
+
+
+@tool(CHANGE)
+async def vm_register(vm: str) -> str:
+    """Inscrit dans la bibliothèque de Workstation une VM créée par script (sans la démarrer).
+
+    Ouvre la VM dans Workstation (qui se lance s'il est fermé) : c'est lui qui l'ajoute à sa bibliothèque.
+    L'onglet ouvert verrouille la VM ; vm_delete le ferme lui-même au besoin."""
+    _, v = _ctx(vm)
+    if _in_library(v.vmx):
+        return f"« {v.name} » est déjà dans la bibliothèque."
+    vmware = _vmrun().path.parent / "vmware.exe"
+    if not vmware.is_file():
+        raise FileNotFoundError(f"vmware.exe introuvable à côté de vmrun ({vmware})")
+    subprocess.Popen([str(vmware), str(v.vmx)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=subprocess.DETACHED_PROCESS)
+    for _ in range(30):
+        await asyncio.sleep(1)
+        if _in_library(v.vmx):
+            return f"« {v.name} » ajoutée à la bibliothèque Workstation (ouverte dans un onglet, éteinte)."
+    return (f"« {v.name} » est ouverte dans Workstation ; elle apparaîtra dans le fichier de bibliothèque "
+            "quand Workstation l'enregistrera (au plus tard à sa fermeture).")
 
 
 # ─────────────────────────── 11-15 : invité ───────────────────────────

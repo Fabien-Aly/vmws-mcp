@@ -13,6 +13,7 @@ Fichier : %USERPROFILE%\\.vmws-mcp\\config.toml (ou chemin dans VMWS_CONFIG).
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +47,26 @@ class Config:
 def config_path() -> Path:
     env = os.environ.get("VMWS_CONFIG")
     return Path(env) if env else Path.home() / ".vmws-mcp" / "config.toml"
+
+
+def remove_vm_section(name: str, path: Path | None = None) -> bool:
+    """Retire la section [vms."<name>"] de config.toml (VM supprimée). Le reste du fichier est gardé tel quel."""
+    path = path or config_path()
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    head = re.compile(r'^\[vms\."(.*)"\]\s*$')
+    out, skip, removed = [], False, False
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("["):
+            m = head.match(line.strip())
+            skip = bool(m) and norm_name(m.group(1)) == norm_name(name)
+            removed |= skip
+        if not skip:
+            out.append(line)
+    if removed:
+        path.write_text(re.sub(r"\n{3,}", "\n\n", "".join(out)), encoding="utf-8")
+    return removed
 
 
 def load_config(path: Path | None = None) -> Config:

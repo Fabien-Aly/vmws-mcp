@@ -1,6 +1,6 @@
 """Pilote une VM par VNC : suite d'actions en arguments.
 
-  key:Return | key:space | key:ctrl+alt+Delete | type:texte | pw:<vm>|<user> | wait:2 | shot:chemin.png
+  Invité en clavier AZERTY (fr). key:Return | key:space | key:ctrl+alt+Delete | type:texte | pw:<vm>|<user> | wait:2 | shot:chemin.png
 `pw:` lit le mot de passe dans le coffre et le tape sans jamais l'afficher.
 """
 
@@ -15,7 +15,8 @@ import keyring
 
 KEYS = {"Return": 0xFF0D, "Enter": 0xFF0D, "space": 0x20, "Tab": 0xFF09, "Escape": 0xFF1B, "Delete": 0xFFFF,
         "BackSpace": 0xFF08, "ctrl": 0xFFE3, "alt": 0xFFE9, "shift": 0xFFE1, "win": 0xFFEB,
-        "Up": 0xFF52, "Down": 0xFF54, "Left": 0xFF51, "Right": 0xFF53, "F4": 0xFFC1}
+        "Up": 0xFF52, "Down": 0xFF54, "Left": 0xFF51, "Right": 0xFF53,
+        **{f"F{i}": 0xFFBE + i - 1 for i in range(1, 13)}}  # F1..F12 (consoles de l'installateur Debian)
 SHOT = Path(__file__).with_name("vnc_shot.py")
 
 
@@ -42,14 +43,20 @@ def press(s, combo):
         key(s, sym, False); time.sleep(0.03)
 
 
+SHIFTED = "/.+>?%"  # invité AZERTY (keyMap fr) : chiffres et ces signes demandent Maj
+
+
 def type_text(s, text):
+    """Invité en clavier AZERTY (fr). Un invité resté en QWERTY tape n'importe quoi (a -> q) :
+    corriger d'abord son clavier (Debian : XKBLAYOUT="fr" dans /etc/default/keyboard)."""
     for ch in text:
-        if ch.isupper() or ch.isdigit() or ch in "/.+>?%":
+        shift = ch.isupper() or ch.isdigit() or ch in SHIFTED
+        if shift:
             key(s, KEYS["shift"], True)
-        press(s, ch) if ch != "+" else (key(s, ord("+"), True), key(s, ord("+"), False))
-        if ch.isupper() or ch.isdigit() or ch in "/.+>?%":
+        key(s, ord(ch), True); time.sleep(0.02); key(s, ord(ch), False)
+        if shift:
             key(s, KEYS["shift"], False)
-        time.sleep(0.05)
+        time.sleep(0.04)
 
 
 port = int(sys.argv[1])
@@ -60,6 +67,13 @@ for action in sys.argv[2:]:
         press(s, arg)
     elif kind == "type":
         type_text(s, arg)
+    elif kind in ("raw", "rawshift", "rawaltgr"):  # étalonnage : keysyms envoyés tels quels
+        mod = {"raw": None, "rawshift": KEYS["shift"], "rawaltgr": 0xFFEA}[kind]
+        for ch in arg:
+            if mod: key(s, mod, True)
+            key(s, ord(ch), True); time.sleep(0.02); key(s, ord(ch), False)
+            if mod: key(s, mod, False)
+            time.sleep(0.03)
     elif kind == "pw":
         vm, user = arg.split("|")
         pw = keyring.get_password("vmws-mcp", f"{vm.casefold()}|{user.casefold()}")

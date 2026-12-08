@@ -12,7 +12,7 @@ skill (`skills/vmws-admin`) containing the rules and step-by-step recipes.
 
 > Tool messages and the skill are written in French; the tools themselves are language-agnostic.
 
-## Tools (17)
+## Tools (20)
 
 | # | Tool | Purpose | Risk |
 |---|---|---|---|
@@ -33,8 +33,11 @@ skill (`skills/vmws-admin`) containing the rules and step-by-step recipes.
 | 15 | `vm_screenshot` | screenshot, returned to the agent as an image | read |
 | + | `guest_exec` | PowerShell (Windows) or bash (Linux) script in the VM, with output and exit code | **destructive** |
 | + | `guest_job` | follow a long-running background job | read |
+| + | `vm_delete` | delete a VM and all its files, then clean the Workstation library, its passwords and its `config.toml` section | **destructive** |
+| + | `vm_set_network` | connect a powered-off VM's network adapter to nat, bridged, hostonly or VMnetN | change |
+| + | `vm_register` | add a script-created VM to the Workstation library (without starting it) | change |
 
-No VM deletion, no shared folders, no port forwarding: deliberately left out.
+No shared folders, no port forwarding: deliberately left out.
 
 ## Guardrails
 
@@ -45,7 +48,14 @@ No VM deletion, no shared folders, no port forwarding: deliberately left out.
   agent. Scripts reference `{{secret:NAME}}`; every output is masked (`***`). The script sent to the VM deletes itself
   once it has run, and its local copy is removed right after upload.
 - **vmrun without a shell**: argument lists, values starting with `-` rejected, bounded timeouts.
-- **Protected VMs** (`protected = true`): snapshot revert and delete are refused.
+- **Protected VMs** (`protected = true`): snapshot revert, snapshot delete and VM delete are refused.
+- **VM deletion** (`vm_delete`): `confirm` must repeat the VM's exact name (the agent asks the user first); refused
+  while the VM is running, when its disk is missing (unplugged drive) or when a linked clone depends on it (VMware
+  itself does not check). After `vmrun deleteVM`, the folder is checked and any leftover file is reported. The library
+  If the VM is open in a Workstation tab (`.vmx.lck` held by a live process), the tool closes that tab itself (UI
+  Automation + a click posted as a window message, no mouse or keyboard). The library entry is removed only while
+  Workstation is closed (it would rewrite the file on exit): if it is open, the VM is queued and removed on the first
+  tool call after it closes; a `.vmls.bak` copy is kept.
 - **Encrypted VMs** (often Windows 11 with a vTPM): the password Workstation stored itself in Credential Manager
   (`VMware Encrypted VM: <vmx>`) is used automatically; otherwise set it with `vmws-mcp set-vm-password`.
 - Known limit: `vmrun` takes the guest password as an argument (`-gp`), so other programs on the host can see it while
@@ -74,6 +84,7 @@ Store guest passwords (hidden input):
 .venv\Scripts\vmws-mcp set-credential "*" Administrator     # applies to every VM
 .venv\Scripts\vmws-mcp set-vm-password "MyVM"               # only for encrypted VMs
 .venv\Scripts\vmws-mcp set-secret DSRM_PASSWORD             # usable in scripts as {{secret:DSRM_PASSWORD}}
+.venv\Scripts\vmws-mcp delete-secret DSRM_PASSWORD          # once the lab is torn down
 ```
 
 Optional configuration in `%USERPROFILE%\.vmws-mcp\config.toml`:
@@ -99,20 +110,22 @@ claude mcp add vmws --scope user -- "<clone path>\.venv\Scripts\vmws-mcp.exe"
 Copy the skill `skills/vmws-admin/SKILL.md` (rules, AD recipes, domain join, Linux) to
 `%USERPROFILE%\.claude\skills\vmws-admin\`.
 
-## Create a Windows 11 lab VM (zero clicks)
+## Create lab VMs (no clicks)
 
-`tools/new_win11_vm.py` prepares a Windows 11 (fr-FR) VM with an unattended install: TPM / Secure Boot checks bypassed
-(a vTPM would force VM encryption, which cannot be created from the command line), built-in Administrator enabled,
-VMware Tools installed at first logon, random password stored straight into Credential Manager.
+Scripts in `tools/` (`uv pip install -e ".[tools]"`, then `.venv\Scripts\python tools\<script>`). They find
+Workstation on their own (registry or `VMRUN_PATH`) and create VMs in the folder set in its preferences
+(otherwise `Documents\Virtual Machines`, or `--dir`). VMs are fr-FR with an AZERTY keyboard.
 
-```powershell
-uv pip install -e ".[tools]"
-.venv\Scripts\python tools\new_win11_vm.py W11-LAB --iso C:\ISO\Win11_fr-fr.iso
-```
+| Script | Purpose |
+|---|---|
+| `new_win11_vm.py <NAME> --iso <Win11.iso> --start` | Windows 11 without TPM, Administrator enabled, VMware Tools installed, `--computer-name`; `--server standard/datacenter [--core]` for Windows Server |
+| `new_debian_vm.py <NAME> --iso <netinst.iso> --start` | Debian without desktop (preseed), SSH, open-vm-tools, `--user`, `--net`, `--net2` |
+| `new_empty_vm.py <NAME> --os win11/debian --net vmnet1` | empty UEFI VM that boots over PXE (FOG/WDS target) |
+| `vmnet_dhcp.py status / off vmnet8 / on vmnet8` | turns a network's VMware DHCP off or back on (UAC prompt), with a backup |
+| `finish_vm.py <NAME>` | VM powered off: unplugs CDs, deletes `vmws-*.iso` (they hold the password), removes VNC |
+| `vnc_shot.py`, `vnc_ctl.py`, `vnc_space.py` | see and drive the VM over VNC before VMware Tools (guest in AZERTY) |
 
-Then: start the VM, run `tools\vnc_space.py 5971 25` (presses Space at "Press any key to boot from CD"), wait for
-`guest_tools_state` = `running`, and **remove VNC access and the `vmws-unattend.iso` disc from the .vmx** (it contains
-the password). `tools\vnc_ctl.py` and `tools\vnc_shot.py` let you drive / see the VM over VNC before Tools are installed.
+Account passwords go straight into Credential Manager (stored beforehand by the user, otherwise generated).
 
 ## Known pitfalls
 

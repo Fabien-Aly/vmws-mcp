@@ -6,6 +6,7 @@
     vmws-mcp set-credential "*" Administrateur    … valable pour toutes les VM (clones compris)
     vmws-mcp set-vm-password "MaVM"                 mot de passe de chiffrement d'une VM chiffrée
     vmws-mcp set-secret DSRM_PASSWORD             enregistre un secret utilisable via {{secret:DSRM_PASSWORD}}
+    vmws-mcp delete-secret DSRM_PASSWORD          efface un secret (lab démonté)
 
 Les saisies passent par getpass : rien n'apparaît à l'écran ni dans l'historique.
 """
@@ -38,6 +39,8 @@ def main() -> None:
     v.add_argument("vm")
     s = sub.add_parser("set-secret", help="secret utilisable dans les scripts via {{secret:NOM}}")
     s.add_argument("name")
+    d = sub.add_parser("delete-secret", help="efface un secret (lab démonté)")
+    d.add_argument("name")
     args = parser.parse_args()
 
     if args.cmd in (None, "serve"):
@@ -56,6 +59,8 @@ def main() -> None:
     elif args.cmd == "set-secret":
         vault.set_secret(args.name, _ask(f"Valeur de {args.name} : "))
         print("Enregistré dans le Gestionnaire d'identification Windows.")
+    elif args.cmd == "delete-secret":
+        print("Effacé." if vault.delete_secret(args.name) else f"Aucun secret « {args.name} ».")
 
 
 if __name__ == "__main__":

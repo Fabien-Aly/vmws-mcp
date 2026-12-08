@@ -1,44 +1,92 @@
-"""Prépare une VM Windows 11 sans TPM (installation sans clic) : usage `python new_win11_vm.py <NOM> --iso <Win11.iso>`.
+"""Crée une VM Windows 11 sans TPM, ou Windows Server, installation sans clic :
+`python new_win11_vm.py <NOM> --iso <Win11.iso> [--memory 4096] [--disk 60] [--start]`
+`python new_win11_vm.py <NOM> --iso <Server.iso> --server standard|datacenter [--core] [--start]`.
 
-Étapes ensuite : vmrun start, `vnc_space.py 5971 25` (« Press any key »), attendre `checkToolsState` = running,
-puis retirer VNC et l'ISO vmws-unattend.iso (elle contient le mot de passe) du vmx.
-Prépare la VM : mot de passe (coffre Windows), ISO autounattend, disque, vmx, config vmws."""
+- Windows Server : l'édition est cherchée dans le install.wim de l'ISO ; clé générique KMS (GVLK) publique,
+  qui installe sans activer (lab).
 
+- Mot de passe court (préférence CEO 2026-12-07) : repris du coffre si le CEO l'a enregistré avant
+  (`vmws-mcp set-credential "<NOM>" Administrateur`), sinon généré (8 caractères) ; jamais affiché.
+  Politique de mot de passe simple dans la VM : ni complexité, ni longueur minimale, ni expiration.
+- `--start` : démarre la VM et appuie lui-même sur Espace (« Press any key to boot from CD »).
+- Écran visible par VNC (port libre choisi automatiquement ; `vnc_shot.py <port> <png>`).
+- Fin d'installation : `finish_vm.py <NOM>` (VM arrêtée) retire l'ISO autounattend (mot de passe) et VNC."""
+
+import argparse
 import io
-import secrets
-import string
-import subprocess
+import re
+import struct
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-import keyring
 import pycdlib
-
-import argparse
+from _vmtools import WS_DIR, default_vm_dir, free_vnc_port, lab_password, make_disk, press_space, register, start_vm, wait_running, write_vmx
 
 ap = argparse.ArgumentParser(description="Crée une VM Windows 11 (fr-FR) à installation automatique")
 ap.add_argument("name", help="nom de la VM, ex. W11-LAB")
 ap.add_argument("--iso", required=True, help="chemin de l'ISO Windows 11 fr-FR")
-ap.add_argument("--dir", default=str(Path.home() / "Documents" / "Virtual Machines"), help="dossier parent des VM")
+ap.add_argument("--dir", default=default_vm_dir(), help="dossier parent des VM")
 ap.add_argument("--memory", type=int, default=4096, help="mémoire en Mo")
 ap.add_argument("--cpus", type=int, default=4)
+ap.add_argument("--disk", type=int, default=64, help="taille du disque en Go")
+ap.add_argument("--start", action="store_true", help="démarrer et passer « Press any key » tout seul")
+ap.add_argument("--computer-name", help="nom d'ordinateur Windows (15 caractères max) ; défaut : nom de la VM")
+ap.add_argument("--server", choices=["standard", "datacenter"], help="ISO Windows Server : édition à installer")
+ap.add_argument("--core", action="store_true", help="Windows Server sans interface graphique (Server Core)")
+ap.add_argument("--net", default="nat", help="réseau : nat, hostonly, bridged ou vmnetN")
 args = ap.parse_args()
 NAME = args.name
 VMDIR = Path(args.dir) / NAME
 WIN_ISO = str(Path(args.iso).resolve())
-TOOLS_ISO = r"C:\Program Files\VMware\VMware Workstation\windows.iso"
-VDISK = r"C:\Program Files\VMware\VMware Workstation\vmware-vdiskmanager.exe"
-VNC_PORT = 5971
-
+TOOLS_ISO = str(WS_DIR / "windows.iso")
+CNAME = args.computer_name or NAME
+if len(CNAME) > 15 or " " in CNAME:
+    raise SystemExit("nom trop long pour un nom d'ordinateur Windows (15 caractères maximum)")
 if VMDIR.exists():
     raise SystemExit(f"{VMDIR} existe déjà")
+
+# Clés génériques KMS (GVLK) publiées par Microsoft : installent sans activer.
+GVLK = {("2025", "standard"): "TVRH6-WHNXV-R9WG3-9XRFY-MY832", ("2025", "datacenter"): "D764K-2NDRG-47T6Q-P8T8W-YP6DF",
+        ("2022", "standard"): "VDYBN-27WPP-V4HQT-9VMD4-VMK7H", ("2022", "datacenter"): "WX4NM-KYWYW-QJJR4-XV3QB-6VM33",
+        ("2019", "standard"): "N69G4-B89J2-4G8F4-WWYCC-J464C", ("2019", "datacenter"): "WMDGN-G9PQG-XVVXX-R3X43-63DFG"}
+
+
+def server_image(iso_path: str, edition: str, core: bool) -> tuple[int, str]:
+    """Index de l'image dans sources/install.wim (lu dans l'ISO sans l'extraire) et version (2019/2022/2025)."""
+    iso = pycdlib.PyCdlib()
+    iso.open(iso_path)
+    try:
+        with iso.open_file_from_iso(udf_path="/sources/install.wim") as f:
+            hdr = f.read(208)
+            if hdr[:5] != b"MSWIM":
+                raise SystemExit("install.wim illisible (install.esd non géré)")
+            size, off = int.from_bytes(hdr[0x48:0x4F], "little"), struct.unpack_from("<Q", hdr, 0x50)[0]
+            f.seek(off)
+            xml = f.read(size).decode("utf-16-le", errors="replace")
+    finally:
+        iso.close()
+    want_id = "ServerStandard" if edition == "standard" else "ServerDatacenter"
+    want_type = "Server Core" if core else "Server"
+    for index, body in re.findall(r'<IMAGE INDEX="(\d+)">(.*?)</IMAGE>', xml, re.S):
+        eid = re.search(r"<EDITIONID>(.*?)</EDITIONID>", body)
+        itype = re.search(r"<INSTALLATIONTYPE>(.*?)</INSTALLATIONTYPE>", body)
+        name = re.search(r"<NAME>(.*?)</NAME>", body)
+        if eid and itype and eid[1] == want_id and itype[1] == want_type:
+            ver = re.search(r"20\d\d", name[1] if name else "")
+            return int(index), ver[0] if ver else ""
+    raise SystemExit(f"aucune image {want_id} / {want_type} dans l'ISO")
+
+
+if args.server:
+    IMAGE_INDEX, VERSION = server_image(WIN_ISO, args.server, args.core)
+    KEY = GVLK.get((VERSION, args.server))
+    if not KEY:
+        raise SystemExit(f"pas de clé générique connue pour Windows Server {VERSION} {args.server}")
+    print(f"Windows Server {VERSION} {args.server}{' Core' if args.core else ''} : image n°{IMAGE_INDEX}")
+VNC_PORT = free_vnc_port(VMDIR.parent)
 VMDIR.mkdir(parents=True)
 
-# Mot de passe de test généré ici, rangé directement dans le coffre, jamais affiché.
-alphabet = string.ascii_letters + string.digits
-pw = "".join(secrets.choice(alphabet) for _ in range(20)) + "!7a"
-for user in ("Administrateur", "vmws"):
-    keyring.set_password("vmws-mcp", f"{NAME.casefold()}|{user.casefold()}", pw)
+pw, generated = lab_password(NAME, ("Administrateur", "vmws"))
 P = escape(pw)
 
 PS = 'publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" processorArchitecture="amd64"'
@@ -53,6 +101,14 @@ def reg(order, cmd):
 
 lab = [f"reg add HKLM\\SYSTEM\\Setup\\LabConfig /v {v} /t REG_DWORD /d 1 /f"
        for v in ("BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck")]
+if args.server:  # pas de contrôle TPM sur Server ; l'image est choisie par son index
+    INSTALL_FROM = ('<InstallFrom><MetaData wcm:action="add"><Key>/IMAGE/INDEX</Key>'
+                    f"<Value>{IMAGE_INDEX}</Value></MetaData></InstallFrom>")
+    RUN_PE = ""
+else:
+    KEY = "VK7JG-NPHTM-C97JM-9MPGT-3V66T"  # clé générique Windows 11 Pro (installation seulement)
+    INSTALL_FROM = ""
+    RUN_PE = f'<RunSynchronous>{"".join(reg(i + 1, c) for i, c in enumerate(lab))}</RunSynchronous>'
 
 unattend = f"""<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -73,14 +129,14 @@ unattend = f"""<?xml version="1.0" encoding="utf-8"?>
      </ModifyPartitions>
     </Disk>
    </DiskConfiguration>
-   <ImageInstall><OSImage><InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo></OSImage></ImageInstall>
-   <UserData><AcceptEula>true</AcceptEula><ProductKey><Key>VK7JG-NPHTM-C97JM-9MPGT-3V66T</Key><WillShowUI>OnError</WillShowUI></ProductKey></UserData>
-   <RunSynchronous>{"".join(reg(i + 1, c) for i, c in enumerate(lab))}</RunSynchronous>
+   <ImageInstall><OSImage>{INSTALL_FROM}<InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo></OSImage></ImageInstall>
+   <UserData><AcceptEula>true</AcceptEula><ProductKey><Key>{KEY}</Key><WillShowUI>OnError</WillShowUI></ProductKey></UserData>
+   {RUN_PE}
   </component>
  </settings>
  <settings pass="specialize">
   <component name="Microsoft-Windows-Shell-Setup" {PS}>
-   <ComputerName>{NAME}</ComputerName><TimeZone>Romance Standard Time</TimeZone>
+   <ComputerName>{CNAME}</ComputerName><TimeZone>Romance Standard Time</TimeZone>
   </component>
   <component name="Microsoft-Windows-Deployment" {PS}>
    <RunSynchronous>{reg(1, "reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f")}</RunSynchronous>
@@ -112,6 +168,13 @@ unattend = f"""<?xml version="1.0" encoding="utf-8"?>
 firstlogon = r"""Start-Transcript -Path C:\Windows\Temp\vmws-firstlogon.log
 # Administrateur intégré (SID -500) : pas filtré par l'UAC, c'est le compte utilisé par vmrun
 Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' } | Enable-LocalUser
+# Politique de mot de passe simple (lab) : ni complexité, ni longueur minimale, ni expiration
+net accounts /maxpwage:unlimited /minpwlen:0
+$inf = Join-Path $env:TEMP 'pwpol.inf'
+secedit /export /cfg $inf /areas SECURITYPOLICY | Out-Null
+(Get-Content $inf) -replace 'PasswordComplexity\s*=\s*1', 'PasswordComplexity = 0' | Set-Content $inf
+secedit /configure /db (Join-Path $env:TEMP 'pwpol.sdb') /cfg $inf /areas SECURITYPOLICY | Out-Null
+Get-LocalUser | Where-Object Enabled | Set-LocalUser -PasswordNeverExpires $true
 # VMware Tools (CD monté par le vmx)
 # Workstation 26 : le CD ne contient que setup.exe (setup64.exe sur les versions plus anciennes)
 $setup = foreach ($d in Get-PSDrive -PSProvider FileSystem) {
@@ -139,31 +202,36 @@ unattend_iso = VMDIR / "vmws-unattend.iso"
 iso.write(str(unattend_iso))
 iso.close()
 
-subprocess.run([VDISK, "-c", "-s", "64GB", "-a", "lsilogic", "-t", "0", str(VMDIR / f"{NAME}.vmdk")],
-               check=True, capture_output=True)
+make_disk(VMDIR / f"{NAME}.vmdk", args.disk)
 
 vmx = {
     ".encoding": "UTF-8", "config.version": "8", "virtualHW.version": "22", "displayName": NAME,
-    "guestOS": "windows11-64", "firmware": "efi", "uefi.secureBoot.enabled": "FALSE",
+    "guestOS": "windows2022srvnext-64" if args.server else "windows11-64", "firmware": "efi", "uefi.secureBoot.enabled": "FALSE",
     "numvcpus": str(args.cpus), "cpuid.coresPerSocket": str(args.cpus), "memsize": str(args.memory),
     "nvme0.present": "TRUE", "nvme0:0.present": "TRUE", "nvme0:0.fileName": f"{NAME}.vmdk",
     "sata0.present": "TRUE",
     "sata0:0.present": "TRUE", "sata0:0.deviceType": "cdrom-image", "sata0:0.fileName": WIN_ISO,
     "sata0:1.present": "TRUE", "sata0:1.deviceType": "cdrom-image", "sata0:1.fileName": str(unattend_iso),
     "sata0:2.present": "TRUE", "sata0:2.deviceType": "cdrom-image", "sata0:2.fileName": TOOLS_ISO,
-    "ethernet0.present": "TRUE", "ethernet0.connectionType": "nat", "ethernet0.virtualDev": "e1000e",
+    "ethernet0.present": "TRUE", "ethernet0.virtualDev": "e1000e",
     "ethernet0.addressType": "generated", "usb_xhci.present": "TRUE", "usb.present": "TRUE",
     "pciBridge0.present": "TRUE", "vmci0.present": "TRUE", "hpet0.present": "TRUE",
     "floppy0.present": "FALSE", "mks.enable3d": "FALSE", "tools.syncTime": "TRUE",
     "RemoteDisplay.vnc.enabled": "TRUE", "RemoteDisplay.vnc.port": str(VNC_PORT), "RemoteDisplay.vnc.keyMap": "fr",
 }
+if args.net.lower().startswith("vmnet"):
+    vmx |= {"ethernet0.connectionType": "custom", "ethernet0.vnet": args.net.upper().replace("VMNET", "VMnet")}
+else:
+    vmx["ethernet0.connectionType"] = args.net
 for b in (4, 5, 6, 7):
     vmx |= {f"pciBridge{b}.present": "TRUE", f"pciBridge{b}.virtualDev": "pcieRootPort", f"pciBridge{b}.functions": "8"}
-(VMDIR / f"{NAME}.vmx").write_text("".join(f'{k} = "{v}"\n' for k, v in vmx.items()), encoding="utf-8")
-
-cfg = Path.home() / ".vmws-mcp" / "config.toml"
-cfg.parent.mkdir(exist_ok=True)
-text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
-if f'[vms."{NAME}"]' not in text:
-    cfg.write_text(text + f'\n[vms."{NAME}"]\nuser = "Administrateur"\n', encoding="utf-8")
-print("prêt :", *sorted(p.name for p in VMDIR.iterdir()))
+VMX = VMDIR / f"{NAME}.vmx"
+write_vmx(VMX, vmx)
+register(NAME, "Administrateur")
+print("prêt :", *sorted(p.name for p in VMDIR.iterdir()), f"| VNC {VNC_PORT}",
+      "| mot de passe :", "généré (coffre)" if generated else "repris du coffre")
+if args.start:
+    start_vm(VMX)
+    wait_running(VMX)
+    press_space(VNC_PORT, 30)  # « Press any key to boot from CD or DVD »
+    print("démarrée : installation lancée")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 import keyring
+import keyring.errors
 
 CRED_SERVICE = "vmws-mcp"
 SECRET_SERVICE = "vmws-mcp-secret"
@@ -68,6 +69,24 @@ def get_vm_password(vm_name: str, vmx: str | None = None) -> str:
             f'vmws-mcp set-vm-password "{vm_name}"'
         )
     return pw
+
+
+def _delete(service: str, key: str) -> bool:
+    try:
+        keyring.delete_password(service, key)
+        return True
+    except keyring.errors.PasswordDeleteError:
+        return False
+
+
+def forget_vm(vm_name: str, users: list[str]) -> int:
+    """Efface les mots de passe propres à une VM supprimée (comptes donnés + chiffrement). Renvoie le nombre effacé."""
+    n = sum(_delete(CRED_SERVICE, _cred_key(vm_name, u)) for u in {u.casefold() for u in users if u})
+    return n + _delete(VMPW_SERVICE, vm_name.casefold())
+
+
+def delete_secret(name: str) -> bool:
+    return _delete(SECRET_SERVICE, name)
 
 
 def set_secret(name: str, value: str) -> None:
