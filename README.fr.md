@@ -5,7 +5,7 @@
 Serveur MCP minimal et prudent pour **VMware Workstation Pro** sous Windows, basé sur `vmrun`
 (aucun service vmrest à lancer), pensé pour qu'un agent IA administre des VM sans jamais voir un mot de passe.
 
-## Outils (20)
+## Outils (22)
 
 | # | Outil | Rôle | Risque |
 |---|---|---|---|
@@ -29,6 +29,8 @@ Serveur MCP minimal et prudent pour **VMware Workstation Pro** sous Windows, bas
 | + | `vm_delete` | supprimer une VM et tous ses fichiers, puis nettoyer la bibliothèque Workstation, ses mots de passe et sa section de `config.toml` | **destructif** |
 | + | `vm_set_network` | brancher une carte réseau d'une VM éteinte sur nat, bridged, hostonly ou VMnetN | modif |
 | + | `vm_register` | inscrire dans la bibliothèque Workstation une VM créée par script (sans la démarrer) | modif |
+| + | `vm_info` | matériel d'une VM : mémoire, processeurs, cartes réseau, disques, lecteurs CD, micrologiciel, TPM | lecture |
+| + | `vm_configure` | VM éteinte : changer mémoire et processeurs, ajouter une carte réseau ou un disque neuf | modif |
 
 Pas de dossiers partagés, pas de redirection de ports : volontairement absents.
 

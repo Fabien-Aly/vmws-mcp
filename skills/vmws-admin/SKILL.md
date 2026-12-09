@@ -6,8 +6,8 @@ description: Administrer les VM VMware Workstation Pro (Windows) avec le serveur
 # Administrer les VM avec vmws
 
 Outils du serveur MCP `vmws` : `vm_list`, `vm_start`, `vm_stop`, `vm_reset`, `vm_suspend`,
-`snapshot_list`, `snapshot_take`, `snapshot_revert`, `snapshot_delete`, `vm_clone`, `vm_delete`, `vm_set_network`,
-`vm_register`, `guest_ip`, `guest_tools_state`, `guest_copy_to`, `guest_copy_from`, `vm_screenshot`, `guest_exec`,
+`snapshot_list`, `snapshot_take`, `snapshot_revert`, `snapshot_delete`, `vm_clone`, `vm_delete`, `vm_info`,
+`vm_configure`, `vm_set_network`, `vm_register`, `guest_ip`, `guest_tools_state`, `guest_copy_to`, `guest_copy_from`, `vm_screenshot`, `guest_exec`,
 `guest_job`.
 
 ## Recettes détaillées (lire seulement celle dont on a besoin)
@@ -82,10 +82,22 @@ supposer un chemin : le demander à l'utilisateur si rien ne répond.
 
 1. `vm_stop(vm)` (le .vmx n'est pas modifiable VM allumée), attendre qu'elle soit éteinte (`vm_list`).
 2. `vm_set_network(vm, "nat" | "bridged" | "hostonly" | "VMnetN", adapter=0)`. VMnet0/1/8 sont enregistrés
-   sous leur nom standard (bridged/hostonly/nat). La carte doit exister (sinon l'ajouter dans Workstation).
+   sous leur nom standard (bridged/hostonly/nat). La carte doit exister (`vm_info` les liste ;
+   sinon `vm_configure(vm, add_network=…)` en ajoute une, déjà branchée sur le réseau voulu).
 3. `vm_start(vm)`, puis `guest_ip(vm)` : l'adresse change de sous-réseau (DHCP du VMnet visé). Une VM en IP fixe
    (contrôleur de domaine) garde son adresse : la changer dans la VM si le sous-réseau change.
 4. Workstation réécrit le .vmx au démarrage mais garde le nouveau réseau ; rien à faire dans son interface.
+
+## Recette : voir ou changer le matériel d'une VM (validé le 2026-12-09)
+
+1. `vm_info(vm)` : mémoire, processeurs, cartes réseau (réseau, modèle, MAC), disques (emplacement, taille),
+   lecteurs CD, micrologiciel, TPM. Toujours le lire avant de modifier.
+2. `vm_stop(vm)`, puis `vm_configure(vm, memory_mb=4096, cpus=2, add_network="VMnet2", add_disk_gb=20)` (un ou
+   plusieurs paramètres). Mémoire en multiple de 4, plafonnée à la RAM de l'hôte ; processeurs sur un seul socket.
+   La carte ajoutée reprend le modèle de la première ; le disque neuf (extensible) va sur le contrôleur du premier.
+3. `vm_start(vm)`. Un disque ajouté est vide : le partitionner et le formater dans la VM (`guest_exec`). Une
+   nouvelle carte réseau Debian n'est pas configurée d'office : l'ajouter à `/etc/network/interfaces` si besoin.
+4. Retirer une carte ou un disque, ou modifier une VM chiffrée : dans Workstation (Paramètres de la VM).
 
 ## Recette : inscrire une VM dans la bibliothèque de Workstation
 
@@ -119,6 +131,7 @@ Rappeler à l'utilisateur de le rétablir (`on`) quand le lab est démonté.
 | « Autorisations insuffisantes » / « Insufficient permissions » | VM ouverte dans un onglet de Workstation (verrou `.vmx.lck`) | `vm_delete` ferme l'onglet seul ; pour une autre opération, l'onglet doit être fermé |
 | « The VMware Tools are not running » ou outil invité qui attend | Tools pas encore démarrés (installation, démarrage) ou absents | `guest_ip(vm, wait=true)`, sinon `vm_screenshot` ; installation : voir l'écran par VNC |
 | « La VM … est chiffrée » | Mot de passe de chiffrement introuvable | Transmettre `vmws-mcp set-vm-password "<VM>"` à l'utilisateur |
+| « … est chiffrée : sa configuration est dans un bloc chiffré » | `vm_configure` / `vm_set_network` sur une VM chiffrée | La modifier dans Workstation (Paramètres de la VM) |
 | VM « introuvable » dans `vm_list` | Disque externe débranché ou dossier déplacé | Le dire et s'arrêter ; ne rien supprimer à moitié |
 | Outil inconnu (`vm_set_network`…) | Serveur MCP chargé avant sa mise à jour | Redémarrer Claude Code |
 | `guest_job` reste « en cours » après un redémarrage | La session invitée est morte avec le redémarrage ou le compte | Vérifier l'état réel dans la VM ; après un délai raisonnable, `vm_reset` |

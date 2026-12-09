@@ -437,3 +437,66 @@ def test_pending_forget_after_workstation_closes(deleting, cfg, monkeypatch):
     monkeypatch.setattr(server, "_workstation_open", lambda: False)
     server._flush_pending_forget()
     assert forgotten == [vmx] and not pending.exists()
+
+
+# ─── matériel : vm_info / vm_configure ───
+
+HW_VMX = (b'.encoding = "UTF-8"\r\ndisplayName = "Mat"\r\nguestOS = "debian12-64"\r\nfirmware = "efi"\r\n'
+          b'numvcpus = "2"\r\ncpuid.coresPerSocket = "2"\r\nmemsize = "2048"\r\n'
+          b'nvme0.present = "TRUE"\r\nnvme0:0.present = "TRUE"\r\nnvme0:0.fileName = "Mat.vmdk"\r\n'
+          b'sata0.present = "TRUE"\r\nsata0:0.present = "TRUE"\r\nsata0:0.deviceType = "cdrom-raw"\r\n'
+          b'sata0:0.fileName = "auto detect"\r\nsata0:0.startConnected = "FALSE"\r\n'
+          b'ethernet0.present = "TRUE"\r\nethernet0.virtualDev = "vmxnet3"\r\nethernet0.connectionType = "nat"\r\n'
+          b'ethernet0.generatedAddress = "00:0c:29:22:64:bd"\r\n')
+
+
+def make_hw_vm(root):
+    vmx = root / "Mat" / "Mat.vmx"
+    vmx.parent.mkdir(parents=True)
+    vmx.write_bytes(HW_VMX)
+    (vmx.parent / "Mat.vmdk").write_bytes(b"KDMV" + b"\0" * 508 + b'# Disk DescriptorFile\nRW 41943040 SPARSE "Mat.vmdk"\n')
+    return vmx
+
+
+def test_hardware_and_configure(tmp_path):
+    vmx = make_hw_vm(tmp_path)
+    hw = inventory.hardware(vmx)
+    assert hw["mémoire_mo"] == 2048 and hw["processeurs"] == 2 and hw["micrologiciel"] == "efi"
+    assert hw["disques"] == [{"emplacement": "nvme0:0", "fichier": "Mat.vmdk", "taille_go": 20.0}]
+    assert hw["lecteurs_cd"][0]["branché au démarrage"] is False
+    assert hw["cartes_réseau"][0]["mac"] == "00:0c:29:22:64:bd"
+    assert inventory.next_disk_slot(vmx) == "nvme0:1"
+    done = inventory.configure(vmx, 4096, 4, "VMnet2", ("nvme0:1", "Mat-disque2.vmdk"), max_memory_mb=16384, max_cpus=8)
+    assert len(done) == 4
+    hw = inventory.hardware(vmx)
+    assert hw["mémoire_mo"] == 4096 and hw["processeurs"] == 4 and hw["cœurs_par_socket"] == 4
+    assert hw["cartes_réseau"][1] | {"mac": "?"} == {"carte": "ethernet1", "réseau": "VMnet2", "modèle": "vmxnet3",
+                                                   "mac": "?", "branchée au démarrage": True}
+    assert [d["emplacement"] for d in hw["disques"]] == ["nvme0:0", "nvme0:1"]
+    text = vmx.read_bytes()
+    assert text.count(b"memsize") == 1 and b"\n" not in text.replace(b"\r\n", b"")  # CRLF conservé
+    assert inventory.next_disk_slot(vmx) == "nvme0:2"
+    for kw, msg in [({"memory_mb": 1000001}, "Mémoire"), ({"memory_mb": 2050}, "Mémoire"), ({"cpus": 9}, "Processeurs"),
+                    ({"add_network": "wifi"}, "inconnu"), ({}, "Rien à changer")]:
+        with pytest.raises(ValueError, match=msg):
+            inventory.configure(vmx, **kw, max_memory_mb=16384, max_cpus=8)
+
+
+def test_vm_configure_and_info_tools(deleting, cfg, monkeypatch):
+    fake, _ = deleting
+    vmx = make_hw_vm(cfg.clone_dir)
+    monkeypatch.setattr(server, "_host_memory_mb", lambda: 16384)
+    fake.running = str(vmx)
+    with pytest.raises(Exception, match="allumée"):
+        asyncio.run(server.vm_configure("Mat", memory_mb=4096))
+    assert asyncio.run(server.vm_info("Mat"))["état"] == "allumée"
+    fake.running = ""
+    assert "2048 → 4096" in asyncio.run(server.vm_configure("Mat", memory_mb=4096))
+    assert asyncio.run(server.vm_info("Mat"))["mémoire_mo"] == 4096
+    with vmx.open("ab") as f:
+        f.write(b'encryption.keySafe = "x"\r\n')
+    with pytest.raises(Exception, match="chiffrée"):
+        asyncio.run(server.vm_configure("Mat", cpus=1))
+    with pytest.raises(Exception, match="chiffrée"):
+        asyncio.run(server.vm_set_network("Mat", "nat"))
+    assert asyncio.run(server.vm_info("Mat"))["chiffrée"] is True

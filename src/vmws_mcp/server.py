@@ -1,9 +1,11 @@
-"""Serveur MCP vmws : 18 commandes vmrun + exécution de scripts dans la VM (guest_exec / guest_job)."""
+"""Serveur MCP vmws : 20 commandes vmrun + exécution de scripts dans la VM (guest_exec / guest_job)."""
 
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import functools
+import os
 import re
 import subprocess
 import time
@@ -17,7 +19,8 @@ from mcp.types import ToolAnnotations
 from . import vault
 from .config import Config, config_path, load_config, remove_vm_section
 from .guest import GuestRunner, Job
-from .inventory import VM, forget, known_vms, linked_clones, read_inventory, resolve, set_network
+from .inventory import (VM, configure, forget, hardware, known_vms, linked_clones, next_disk_slot, read_inventory,
+                        resolve, set_network)
 from .vault import get_guest_password, get_vm_password
 from .vmrun import VMRun, VmrunError, check_arg
 
@@ -306,6 +309,25 @@ async def vm_delete(vm: str, confirm: str) -> str:
     return "\n".join(report)
 
 
+def _guard_encrypted(vm: VM) -> None:
+    if vm.encrypted:
+        raise PermissionError(f"« {vm.name} » est chiffrée : sa configuration est dans un bloc chiffré du .vmx, "
+                              "à modifier dans Workstation (Paramètres de la VM)")
+
+
+def _host_memory_mb() -> int:
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    st = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+    return int(st.ullTotalPhys // 2**20) // 4 * 4
+
+
 async def _is_running(vm: VM) -> bool:
     return str(vm.vmx).casefold() in (await _vmrun().run("list")).output.casefold()
 
@@ -318,10 +340,61 @@ async def vm_set_network(vm: str, network: str, adapter: int = 0) -> str:
     Effet au prochain démarrage ; dans la VM, renouveler ensuite l'adresse IP si besoin."""
     cfg, v = _ctx(vm)
     _guard_protected(cfg, v, "changement de réseau")
+    _guard_encrypted(v)
     if await _is_running(v):
         raise RuntimeError(f"« {v.name} » est allumée : l'arrêter d'abord (vm_stop)")
     old, new = set_network(v.vmx, network, adapter)
     return f"« {v.name} », carte ethernet{adapter} : {old} → {new}."
+
+
+@tool(READ)
+async def vm_info(vm: str) -> dict:
+    """Configuration matérielle d'une VM : mémoire, processeurs, cartes réseau (réseau, modèle, MAC),
+    disques (emplacement, taille), lecteurs CD, micrologiciel, TPM, état."""
+    _, v = _ctx(vm)
+    info = {"nom": v.name, "fichier": str(v.vmx), "état": "allumée" if await _is_running(v) else "éteinte",
+            "chiffrée": v.encrypted}
+    if v.encrypted:
+        info["note"] = "VM chiffrée : configuration illisible hors de Workstation"
+        return info
+    return info | hardware(v.vmx)
+
+
+@tool(CHANGE)
+async def vm_configure(vm: str, memory_mb: int | None = None, cpus: int | None = None,
+                       add_network: str | None = None, add_disk_gb: int | None = None) -> str:
+    """Change le matériel d'une VM éteinte (vm_stop d'abord) : mémoire en Mo (multiple de 4), nombre de
+    processeurs (un seul socket), ajout d'une carte réseau (nat, bridged, hostonly ou VMnetN, même modèle que
+    la première carte) et/ou d'un disque neuf de add_disk_gb Go (extensible, sur le contrôleur du premier disque).
+    Effet au prochain démarrage. Un disque ajouté est vide : le partitionner dans la VM."""
+    cfg, v = _ctx(vm)
+    _guard_protected(cfg, v, "changement de matériel")
+    _guard_encrypted(v)
+    if await _is_running(v):
+        raise RuntimeError(f"« {v.name} » est allumée : l'arrêter d'abord (vm_stop)")
+    disk, vmdk = None, None
+    if add_disk_gb is not None:
+        if not 1 <= add_disk_gb <= 8192:
+            raise ValueError("Taille du disque : 1 à 8192 Go")
+        slot = next_disk_slot(v.vmx)
+        n = 2
+        while (v.vmx.parent / f"{v.vmx.stem}-disque{n}.vmdk").exists():
+            n += 1
+        vmdk = v.vmx.parent / f"{v.vmx.stem}-disque{n}.vmdk"
+        vdisk = _vmrun().path.parent / "vmware-vdiskmanager.exe"
+        r = await asyncio.to_thread(subprocess.run, [str(vdisk), "-c", "-s", f"{add_disk_gb}GB", "-a", "lsilogic",
+                                                     "-t", "0", str(vmdk)], capture_output=True, timeout=120)
+        if r.returncode or not vmdk.exists():
+            raise RuntimeError("Création du disque échouée : " + (r.stdout + r.stderr).decode("utf-8", "replace")[-300:])
+        disk = (slot, vmdk.name)
+    try:
+        done = configure(v.vmx, memory_mb, cpus, add_network, disk, max_memory_mb=_host_memory_mb(),
+                         max_cpus=os.cpu_count() or 1, windows=v.is_windows)
+    except Exception:
+        if vmdk and vmdk.exists():
+            vmdk.unlink()  # disque créé pour rien : on ne laisse pas de fichier orphelin
+        raise
+    return f"« {v.name} » : " + " ; ".join(done) + ". Effet au prochain démarrage."
 
 
 def _in_library(vmx: Path) -> bool:

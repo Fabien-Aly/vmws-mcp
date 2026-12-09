@@ -12,7 +12,7 @@ skill (`skills/vmws-admin`) containing the rules and step-by-step recipes.
 
 > Tool messages and the skill are written in French; the tools themselves are language-agnostic.
 
-## Tools (20)
+## Tools (22)
 
 | # | Tool | Purpose | Risk |
 |---|---|---|---|
@@ -36,6 +36,8 @@ skill (`skills/vmws-admin`) containing the rules and step-by-step recipes.
 | + | `vm_delete` | delete a VM and all its files, then clean the Workstation library, its passwords and its `config.toml` section | **destructive** |
 | + | `vm_set_network` | connect a powered-off VM's network adapter to nat, bridged, hostonly or VMnetN | change |
 | + | `vm_register` | add a script-created VM to the Workstation library (without starting it) | change |
+| + | `vm_info` | hardware of a VM: memory, CPUs, network adapters, disks, CD drives, firmware, TPM | read |
+| + | `vm_configure` | powered-off VM: change memory and CPUs, add a network adapter or a new disk | change |
 
 No shared folders, no port forwarding: deliberately left out.
 

@@ -181,36 +181,151 @@ STANDARD_NETS = {"bridged": "bridged", "vmnet0": "bridged", "hostonly": "hostonl
                  "nat": "nat", "vmnet8": "nat"}
 
 
+def parse_network(network: str) -> tuple[str, str | None]:
+    """nat, bridged, hostonly ou VMnetN → (connectionType, vnet ou None)."""
+    net = network.strip().casefold().replace("-", "").replace(" ", "")
+    if net in STANDARD_NETS:
+        return STANDARD_NETS[net], None
+    if m := re.fullmatch(r"vmnet(\d{1,2})", net):
+        if int(m.group(1)) > 19:
+            raise ValueError("VMnet0 à VMnet19 seulement")
+        return "custom", f"VMnet{int(m.group(1))}"
+    raise ValueError(f"Réseau inconnu : {network!r} (nat, bridged, hostonly ou VMnetN)")
+
+
+def _rewrite(vmx: Path, drop: str, add: list[tuple[str, str]]) -> None:
+    """Retire les lignes dont la clé correspond à la regex `drop`, ajoute `add` en fin de fichier.
+    Aller-retour latin-1 octet pour octet : encodage et fins de ligne conservés."""
+    text = vmx.read_bytes().decode("latin-1")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = [ln for ln in text.splitlines(keepends=True) if not (drop and re.match(rf"(?:{drop})\s*=", ln, re.I))]
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += nl
+    lines += [f'{k} = "{v}"{nl}' for k, v in add]
+    vmx.write_bytes("".join(lines).encode("latin-1"))
+
+
 def set_network(vmx: Path, network: str, adapter: int = 0) -> tuple[str, str]:
     """Branche la carte ethernet<adapter> d'une VM éteinte sur nat, bridged, hostonly ou VMnetN (réseau perso).
 
     Modifie le .vmx ligne par ligne (encodage et fins de ligne conservés). Renvoie (ancien, nouveau)."""
-    net = network.strip().casefold().replace("-", "").replace(" ", "")
-    if net in STANDARD_NETS:
-        ctype, vnet = STANDARD_NETS[net], None
-    elif m := re.fullmatch(r"vmnet(\d{1,2})", net):
-        if int(m.group(1)) > 19:
-            raise ValueError("VMnet0 à VMnet19 seulement")
-        ctype, vnet = "custom", f"VMnet{int(m.group(1))}"
-    else:
-        raise ValueError(f"Réseau inconnu : {network!r} (nat, bridged, hostonly ou VMnetN)")
+    ctype, vnet = parse_network(network)
     if not 0 <= adapter <= 9:
         raise ValueError("Carte réseau : 0 à 9")
-    raw = vmx.read_bytes()
-    text = raw.decode("latin-1")  # aller-retour octet pour octet
     p = f"ethernet{adapter}"
-    if not re.search(rf'^{p}\.present\s*=\s*"TRUE"', text, re.M | re.I):
-        raise ValueError(f"La VM n'a pas de carte {p} (ajouter la carte dans Workstation)")
     vals = read_vmx(vmx)
+    if vals.get(f"{p}.present", "").upper() != "TRUE":
+        raise ValueError(f"La VM n'a pas de carte {p} (l'ajouter : vm_configure(add_network=…))")
     old_type = vals.get(f"{p}.connectiontype", "bridged")
     old = vals.get(f"{p}.vnet", old_type) if old_type == "custom" else old_type
-    nl = "\r\n" if "\r\n" in text else "\n"
-    lines = [ln for ln in text.splitlines(keepends=True)
-             if not re.match(rf"{p}\.(connectionType|vnet)\s*=", ln, re.I)]
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += nl
-    lines.append(f'{p}.connectionType = "{ctype}"{nl}')
-    if vnet:
-        lines.append(f'{p}.vnet = "{vnet}"{nl}')
-    vmx.write_bytes("".join(lines).encode("latin-1"))
+    _rewrite(vmx, rf"{p}\.(connectionType|vnet)", [(f"{p}.connectionType", ctype)] + ([(f"{p}.vnet", vnet)] if vnet else []))
     return old, vnet or ctype
+
+
+# ─────────────────────────── matériel : lecture et modification ───────────────────────────
+
+DISK_SLOTS = {"nvme": 15, "scsi": 16, "sata": 30, "ide": 2}  # emplacements par contrôleur
+
+
+def _vmdk_path(vmx: Path, name: str) -> Path:
+    return Path(name) if Path(name).is_absolute() else vmx.parent / name
+
+
+def disk_size_gb(vmdk: Path) -> float | None:
+    """Taille déclarée du disque (lignes RW/RDONLY du descripteur, en secteurs de 512 octets)."""
+    try:
+        with vmdk.open("rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return None
+    sectors = sum(int(n) for n in re.findall(rb"^(?:RW|RDONLY)\s+(\d+)\s", head, re.M))
+    return round(sectors * 512 / 2**30, 1) if sectors else None
+
+
+def hardware(vmx: Path) -> dict:
+    """Configuration matérielle lue dans le .vmx (VM non chiffrée)."""
+    v = read_vmx(vmx)
+    nics, disks, cds = [], [], []
+    for i in range(10):
+        p = f"ethernet{i}"
+        if v.get(f"{p}.present", "").upper() != "TRUE":
+            continue
+        t = v.get(f"{p}.connectiontype", "bridged")
+        nics.append({"carte": p, "réseau": v.get(f"{p}.vnet", t) if t == "custom" else t,
+                     "modèle": v.get(f"{p}.virtualdev", "?"),
+                     "mac": v.get(f"{p}.address") or v.get(f"{p}.generatedaddress") or "?",
+                     "branchée au démarrage": v.get(f"{p}.startconnected", "TRUE").upper() != "FALSE"})
+    for key in sorted(v):
+        m = re.fullmatch(r"((nvme|scsi|sata|ide)\d+:\d+)\.present", key)
+        if not m or v[key].upper() != "TRUE":
+            continue
+        slot, name = m.group(1), v.get(f"{m.group(1)}.filename", "")
+        if "cdrom" in v.get(f"{slot}.devicetype", "").lower():
+            cds.append({"emplacement": slot, "fichier": name or "?",
+                        "branché au démarrage": v.get(f"{slot}.startconnected", "TRUE").upper() != "FALSE"})
+        elif name.lower().endswith(".vmdk"):
+            disks.append({"emplacement": slot, "fichier": name, "taille_go": disk_size_gb(_vmdk_path(vmx, name))})
+    cpus = int(v.get("numvcpus", "1") or 1)
+    return {"système": v.get("guestos", "?"), "micrologiciel": v.get("firmware", "bios"),
+            "mémoire_mo": int(v.get("memsize", "0") or 0), "processeurs": cpus,
+            "cœurs_par_socket": int(v.get("cpuid.corespersocket", str(cpus)) or cpus),
+            "tpm": v.get("vtpm.present", "").upper() == "TRUE",
+            "cartes_réseau": nics, "disques": disks, "lecteurs_cd": cds}
+
+
+def next_disk_slot(vmx: Path) -> str:
+    """Premier emplacement libre sur le contrôleur du premier disque (ex. nvme0:1)."""
+    hw = hardware(vmx)
+    if not hw["disques"]:
+        raise ValueError("La VM n'a aucun disque : impossible de savoir sur quel contrôleur ajouter le nouveau")
+    v = read_vmx(vmx)
+    ctrl = hw["disques"][0]["emplacement"].split(":")[0]
+    bus = re.match(r"[a-z]+", ctrl).group(0)
+    for unit in range(DISK_SLOTS[bus]):
+        if bus == "scsi" and unit == 7:  # réservé au contrôleur
+            continue
+        if v.get(f"{ctrl}:{unit}.present", "").upper() != "TRUE":
+            return f"{ctrl}:{unit}"
+    raise ValueError(f"Plus d'emplacement libre sur {ctrl}")
+
+
+def configure(vmx: Path, memory_mb: int | None = None, cpus: int | None = None, add_network: str | None = None,
+              add_disk: tuple[str, str] | None = None, *, max_memory_mb: int, max_cpus: int,
+              windows: bool = False) -> list[str]:
+    """Modifie le matériel d'une VM éteinte. add_disk = (emplacement, fichier .vmdk déjà créé).
+    Renvoie la liste des changements (texte)."""
+    hw, done, drop, add = hardware(vmx), [], [], []
+    if memory_mb is not None:
+        if memory_mb < 256 or memory_mb % 4 or memory_mb > max_memory_mb:
+            raise ValueError(f"Mémoire : multiple de 4, de 256 à {max_memory_mb} Mo (RAM de l'hôte)")
+        drop.append(r"memsize")
+        add.append(("memsize", str(memory_mb)))
+        done.append(f"mémoire {hw['mémoire_mo']} → {memory_mb} Mo")
+    if cpus is not None:
+        if not 1 <= cpus <= max_cpus:
+            raise ValueError(f"Processeurs : 1 à {max_cpus} (processeurs logiques de l'hôte)")
+        drop += [r"numvcpus", r"cpuid\.coresPerSocket"]
+        add += [("numvcpus", str(cpus)), ("cpuid.coresPerSocket", str(cpus))]  # un seul socket (Windows client : 2 max)
+        done.append(f"processeurs {hw['processeurs']} → {cpus}")
+    if add_network is not None:
+        ctype, vnet = parse_network(add_network)
+        used = {int(n["carte"][8:]) for n in hw["cartes_réseau"]}
+        free = [i for i in range(10) if i not in used]
+        if not free:
+            raise ValueError("Déjà 10 cartes réseau")
+        p = f"ethernet{free[0]}"
+        model = hw["cartes_réseau"][0]["modèle"] if hw["cartes_réseau"] else ("e1000e" if windows else "vmxnet3")
+        drop.append(rf"{p}\.\w+")
+        add += [(f"{p}.present", "TRUE"), (f"{p}.virtualDev", model), (f"{p}.connectionType", ctype)]
+        add += [(f"{p}.vnet", vnet)] if vnet else []
+        add += [(f"{p}.addressType", "generated"), (f"{p}.startConnected", "TRUE")]
+        done.append(f"carte {p} ajoutée ({model}, {vnet or ctype})")
+    if add_disk is not None:
+        slot, name = add_disk
+        drop.append(rf"{re.escape(slot)}\.\w+")
+        add += [(f"{slot}.present", "TRUE"), (f"{slot}.fileName", name)]
+        done.append(f"disque {name} ajouté en {slot}")
+    if not done:
+        raise ValueError("Rien à changer : préciser memory_mb, cpus, add_network ou add_disk_gb")
+    _rewrite(vmx, "|".join(drop), add)
+    return done
