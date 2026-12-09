@@ -30,7 +30,7 @@ Serveur MCP minimal et prudent pour **VMware Workstation Pro** sous Windows, bas
 | + | `vm_set_network` | brancher une carte réseau d'une VM éteinte sur nat, bridged, hostonly ou VMnetN | modif |
 | + | `vm_register` | inscrire dans la bibliothèque Workstation une VM créée par script (sans la démarrer) | modif |
 | + | `vm_info` | matériel d'une VM : mémoire, processeurs, cartes réseau, disques, lecteurs CD, micrologiciel, TPM | lecture |
-| + | `vm_configure` | VM éteinte : changer mémoire et processeurs, ajouter une carte réseau ou un disque neuf | modif |
+| + | `vm_configure` | VM éteinte : changer mémoire et processeurs, ajouter ou retirer une carte réseau ou un disque | modif |
 
 Pas de dossiers partagés, pas de redirection de ports : volontairement absents.
 

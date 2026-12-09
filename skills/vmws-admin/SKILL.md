@@ -97,7 +97,13 @@ supposer un chemin : le demander à l'utilisateur si rien ne répond.
    La carte ajoutée reprend le modèle de la première ; le disque neuf (extensible) va sur le contrôleur du premier.
 3. `vm_start(vm)`. Un disque ajouté est vide : le partitionner et le formater dans la VM (`guest_exec`). Une
    nouvelle carte réseau Debian n'est pas configurée d'office : l'ajouter à `/etc/network/interfaces` si besoin.
-4. Retirer une carte ou un disque, ou modifier une VM chiffrée : dans Workstation (Paramètres de la VM).
+4. **Retirer** : `vm_configure(vm, remove_network=1)` (numéro de carte, voir `vm_info`) et/ou
+   `vm_configure(vm, remove_disk="nvme0:1")` (emplacement). Le disque de démarrage est refusé. Un disque retiré est
+   seulement débranché : son fichier `.vmdk` reste dans le dossier de la VM ; le dire à l'utilisateur et ne
+   l'effacer qu'avec son accord (règle 7). Avant de retirer un disque, vérifier dans la VM qu'il n'est plus utilisé
+   (fstab Linux, lettre de lecteur Windows), sinon la VM peut ne plus démarrer.
+5. VM chiffrée : sa configuration est dans un bloc chiffré du .vmx, illisible par l'outil ; la modifier dans
+   Workstation (Paramètres de la VM).
 
 ## Recette : inscrire une VM dans la bibliothèque de Workstation
 

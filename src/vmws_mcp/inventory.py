@@ -290,11 +290,30 @@ def next_disk_slot(vmx: Path) -> str:
 
 
 def configure(vmx: Path, memory_mb: int | None = None, cpus: int | None = None, add_network: str | None = None,
-              add_disk: tuple[str, str] | None = None, *, max_memory_mb: int, max_cpus: int,
+              add_disk: tuple[str, str] | None = None, remove_network: int | None = None,
+              remove_disk: str | None = None, *, max_memory_mb: int, max_cpus: int,
               windows: bool = False) -> list[str]:
     """Modifie le matériel d'une VM éteinte. add_disk = (emplacement, fichier .vmdk déjà créé).
-    Renvoie la liste des changements (texte)."""
+    remove_network = numéro de carte ; remove_disk = emplacement (ex. nvme0:1) : le disque est débranché,
+    son fichier reste dans le dossier. Renvoie la liste des changements (texte)."""
     hw, done, drop, add = hardware(vmx), [], [], []
+    if remove_network is not None:
+        p = f"ethernet{remove_network}"
+        if p not in {n["carte"] for n in hw["cartes_réseau"]}:
+            raise ValueError(f"Pas de carte {p} (vm_info les liste)")
+        drop.append(rf"{p}\.\w+")
+        hw["cartes_réseau"] = [n for n in hw["cartes_réseau"] if n["carte"] != p]
+        done.append(f"carte {p} retirée")
+    if remove_disk is not None:
+        slots = [d["emplacement"] for d in hw["disques"]]
+        if remove_disk.strip().casefold() not in slots:
+            raise ValueError(f"Pas de disque en {remove_disk} (disques : {', '.join(slots) or 'aucun'})")
+        if remove_disk.strip().casefold() == slots[0]:
+            raise ValueError(f"{slots[0]} est le disque de démarrage : refusé")
+        slot = remove_disk.strip().casefold()
+        name = next(d["fichier"] for d in hw["disques"] if d["emplacement"] == slot)
+        drop.append(rf"{re.escape(slot)}\.\w+")
+        done.append(f"disque {name} débranché de {slot} (le fichier reste dans le dossier de la VM)")
     if memory_mb is not None:
         if memory_mb < 256 or memory_mb % 4 or memory_mb > max_memory_mb:
             raise ValueError(f"Mémoire : multiple de 4, de 256 à {max_memory_mb} Mo (RAM de l'hôte)")
@@ -326,6 +345,6 @@ def configure(vmx: Path, memory_mb: int | None = None, cpus: int | None = None, 
         add += [(f"{slot}.present", "TRUE"), (f"{slot}.fileName", name)]
         done.append(f"disque {name} ajouté en {slot}")
     if not done:
-        raise ValueError("Rien à changer : préciser memory_mb, cpus, add_network ou add_disk_gb")
+        raise ValueError("Rien à changer : préciser memory_mb, cpus, add_network, add_disk_gb, remove_network ou remove_disk")
     _rewrite(vmx, "|".join(drop), add)
     return done

@@ -362,10 +362,13 @@ async def vm_info(vm: str) -> dict:
 
 @tool(CHANGE)
 async def vm_configure(vm: str, memory_mb: int | None = None, cpus: int | None = None,
-                       add_network: str | None = None, add_disk_gb: int | None = None) -> str:
+                       add_network: str | None = None, add_disk_gb: int | None = None,
+                       remove_network: int | None = None, remove_disk: str | None = None) -> str:
     """Change le matériel d'une VM éteinte (vm_stop d'abord) : mémoire en Mo (multiple de 4), nombre de
     processeurs (un seul socket), ajout d'une carte réseau (nat, bridged, hostonly ou VMnetN, même modèle que
     la première carte) et/ou d'un disque neuf de add_disk_gb Go (extensible, sur le contrôleur du premier disque).
+    remove_network = numéro de carte à retirer ; remove_disk = emplacement du disque à débrancher (ex. nvme0:1,
+    voir vm_info ; jamais le disque de démarrage ; son fichier .vmdk reste dans le dossier).
     Effet au prochain démarrage. Un disque ajouté est vide : le partitionner dans la VM."""
     cfg, v = _ctx(vm)
     _guard_protected(cfg, v, "changement de matériel")
@@ -388,7 +391,8 @@ async def vm_configure(vm: str, memory_mb: int | None = None, cpus: int | None =
             raise RuntimeError("Création du disque échouée : " + (r.stdout + r.stderr).decode("utf-8", "replace")[-300:])
         disk = (slot, vmdk.name)
     try:
-        done = configure(v.vmx, memory_mb, cpus, add_network, disk, max_memory_mb=_host_memory_mb(),
+        done = configure(v.vmx, memory_mb, cpus, add_network, disk, remove_network, remove_disk,
+                         max_memory_mb=_host_memory_mb(),
                          max_cpus=os.cpu_count() or 1, windows=v.is_windows)
     except Exception:
         if vmdk and vmdk.exists():

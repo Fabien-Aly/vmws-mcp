@@ -500,3 +500,22 @@ def test_vm_configure_and_info_tools(deleting, cfg, monkeypatch):
     with pytest.raises(Exception, match="chiffrée"):
         asyncio.run(server.vm_set_network("Mat", "nat"))
     assert asyncio.run(server.vm_info("Mat"))["chiffrée"] is True
+
+
+def test_configure_remove(tmp_path):
+    vmx = make_hw_vm(tmp_path)
+    kw = {"max_memory_mb": 16384, "max_cpus": 8}
+    inventory.configure(vmx, add_network="hostonly", add_disk=("nvme0:1", "Mat-disque2.vmdk"), **kw)
+    with pytest.raises(ValueError, match="démarrage"):
+        inventory.configure(vmx, remove_disk="nvme0:0", **kw)
+    with pytest.raises(ValueError, match="Pas de disque"):
+        inventory.configure(vmx, remove_disk="sata0:0", **kw)  # lecteur CD, pas un disque
+    with pytest.raises(ValueError, match="Pas de carte"):
+        inventory.configure(vmx, remove_network=5, **kw)
+    done = inventory.configure(vmx, remove_network=1, remove_disk="NVMe0:1", **kw)
+    assert len(done) == 2 and "reste" in done[1]
+    hw = inventory.hardware(vmx)
+    assert [n["carte"] for n in hw["cartes_réseau"]] == ["ethernet0"]
+    assert [d["emplacement"] for d in hw["disques"]] == ["nvme0:0"]
+    text = vmx.read_bytes()
+    assert b"ethernet1" not in text and b"nvme0:1" not in text and b"sata0:0.present" in text
