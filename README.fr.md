@@ -101,8 +101,12 @@ Brancher sur Claude Code :
 claude mcp add vmws --scope user -- "<chemin du clone>\.venv\Scripts\vmws-mcp.exe"
 ```
 
-Le skill `skills/vmws-admin/SKILL.md` (règles et recettes AD, jonction au domaine, Linux) se copie dans
-`%USERPROFILE%\.claude\skills\vmws-admin\`.
+Le dossier entier du skill `skills/vmws-admin` (`SKILL.md` avec les règles, plus `recettes/` : création de VM, AD,
+jonction au domaine, démontage d'un lab) se copie dans `%USERPROFILE%\.claude\skills\` :
+
+```powershell
+Copy-Item -Recurse skills\vmws-admin "$env:USERPROFILE\.claude\skills\" -Force
+```
 
 ## Créer des VM de lab (sans clic)
 

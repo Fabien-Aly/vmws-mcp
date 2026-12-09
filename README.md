@@ -107,8 +107,12 @@ Register with Claude Code:
 claude mcp add vmws --scope user -- "<clone path>\.venv\Scripts\vmws-mcp.exe"
 ```
 
-Copy the skill `skills/vmws-admin/SKILL.md` (rules, AD recipes, domain join, Linux) to
-`%USERPROFILE%\.claude\skills\vmws-admin\`.
+Copy the whole skill folder `skills/vmws-admin` (`SKILL.md` with the rules, plus `recettes/`: VM creation, AD,
+domain join, lab teardown) to `%USERPROFILE%\.claude\skills\`:
+
+```powershell
+Copy-Item -Recurse skills\vmws-admin "$env:USERPROFILE\.claude\skills\" -Force
+```
 
 ## Create lab VMs (no clicks)
 
