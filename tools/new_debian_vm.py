@@ -60,7 +60,7 @@ d-i netcfg/get_hostname string {HOST}
 d-i netcfg/get_domain string lab
 d-i netcfg/hostname string {HOST}
 d-i mirror/country string manual
-d-i mirror/http/hostname string ftp.fr.debian.org
+d-i mirror/http/hostname string deb.debian.org
 d-i mirror/http/directory string /debian
 d-i mirror/http/proxy string
 d-i passwd/root-login boolean true
@@ -126,7 +126,7 @@ make_disk(VMDIR / f"{NAME}.vmdk", args.disk)
 
 vmx = {
     ".encoding": "UTF-8", "config.version": "8", "virtualHW.version": "22", "displayName": NAME,
-    "guestOS": "debian12-64", "firmware": "efi", "uefi.secureBoot.enabled": "FALSE",
+    "guestOS": "debian13-64", "firmware": "efi", "uefi.secureBoot.enabled": "FALSE",
     "numvcpus": str(args.cpus), "cpuid.coresPerSocket": str(args.cpus), "memsize": str(args.memory),
     "nvme0.present": "TRUE", "nvme0:0.present": "TRUE", "nvme0:0.fileName": f"{NAME}.vmdk",
     "sata0.present": "TRUE",

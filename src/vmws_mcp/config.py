@@ -7,7 +7,7 @@ Fichier : %USERPROFILE%\\.vmws-mcp\\config.toml (ou chemin dans VMWS_CONFIG).
 
     [vms."DC01"]
     user = "Administrateur"   # compte invité par défaut pour cette VM
-    protected = true          # interdit snapshot_revert / snapshot_delete
+    protected = true          # interdit vm_delete, vm_set_network, vm_configure, snapshot_revert, snapshot_delete
 """
 
 from __future__ import annotations

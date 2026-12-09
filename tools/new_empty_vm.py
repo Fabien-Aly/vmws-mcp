@@ -36,7 +36,7 @@ kind = {"nat": "nat", "hostonly": "hostonly", "bridged": "bridged"}.get(args.net
 nic = args.nic or ("e1000e" if args.os == "win11" else "vmxnet3")
 vmx = {
     ".encoding": "UTF-8", "config.version": "8", "virtualHW.version": "22", "displayName": NAME,
-    "guestOS": "windows11-64" if args.os == "win11" else "debian12-64",
+    "guestOS": "windows11-64" if args.os == "win11" else "debian13-64",
     "firmware": "efi", "uefi.secureBoot.enabled": "FALSE",
     "numvcpus": str(args.cpus), "cpuid.coresPerSocket": str(args.cpus), "memsize": str(args.memory),
     "nvme0.present": "TRUE", "nvme0:0.present": "TRUE", "nvme0:0.fileName": f"{NAME}.vmdk",
