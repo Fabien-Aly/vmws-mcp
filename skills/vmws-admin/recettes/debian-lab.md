@@ -55,6 +55,25 @@ VM créées avec `recettes/creer-vm.md`, scripts lancés en `root` par `guest_ex
    ```
    Les deux dernières lignes évitent que l'écran se verrouille ou s'éteigne pendant le lab.
 
+### Capturer le bureau du client (validé le 2026-12-11)
+
+Pour une procédure, une capture de Firefox sur le client vaut mieux qu'un `curl`. Le client KDE ouvre seul une
+session Wayland pour `user` (autologin SDDM) ; on y lance Firefox depuis `guest_exec` (root), puis `vm_screenshot` :
+
+```bash
+E="env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus MOZ_ENABLE_WAYLAND=1"
+sudo -u user $E setsid -f firefox-esr http://wordpress.fab.local/ >/dev/null 2>&1   # 1er lancement
+sudo -u user $E firefox-esr --new-tab http://wiki.fab.local/ >/dev/null 2>&1        # onglet en plus
+sleep 10
+```
+- Profil Firefox : `~/.config/mozilla/firefox/<x>.default-esr/` (pas `~/.mozilla`). Avant les captures, y ajouter un
+  `user.js` : `browser.translations.automaticallyPopup` à `false` (sinon la fenêtre de traduction cache une page en
+  français) et `browser.sessionstore.resume_from_crash` à `false` (onglet `about:sessionrestore` après un `pkill`).
+- Écran assombri par l'inactivité : `sudo -u user $E busctl --user call org.freedesktop.ScreenSaver /ScreenSaver
+  org.freedesktop.ScreenSaver SimulateUserActivity`, puis recapturer.
+- Aucune saisie de mot de passe dans une page par ce moyen : une interface qui demande une connexion se capture
+  après connexion de l'utilisateur lui-même.
+
 ## Miroir Debian
 
 Toujours `deb.debian.org`. `ftp.fr.debian.org` a servi deux fois des paquets abîmés (« Somme de contrôle de
