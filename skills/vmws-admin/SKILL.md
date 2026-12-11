@@ -117,7 +117,7 @@ supposer un chemin : le demander à l'utilisateur si rien ne répond.
   agents) donne `\` suivi de `$x` développé (souvent vide), et une variable dont la valeur contient `$` ou `` ` ``
   (sels, secrets) est développée aussi : config cassée. N'utiliser `<<EOF` que pour y mettre des variables du
   script ; les valeurs générées s'ajoutent ensuite avec `printf '%s\n' "$VAL" >> fichier`.
-- **`set -o pipefail` + `| head`** : `head` ferme le tube, la commande d'avant reçoit SIGPIPE et le script
+- **`set -o pipefail` + `| head` ou `| grep -q`** : `head` (ou `grep -q`) ferme le tube, la commande d'avant reçoit SIGPIPE et le script
   échoue alors que tout a marché (même risque avec `exit` dans awk). Lire toute l'entrée :
   `awk 'NR==1 {print $5}'`, ou `| tail -n 1`.
 - **Mot de passe MariaDB/MySQL** : `MYSQL_PWD='{{secret:NOM}}' mariadb -h … -u …` plutôt que `-p<mdp>`
@@ -130,6 +130,10 @@ supposer un chemin : le demander à l'utilisateur si rien ne répond.
   `{{secret:…}}` ne sont remplacés que dans le texte passé à `guest_exec`, jamais dans un fichier copié. Passer le
   secret par l'environnement : `export PW='{{secret:NOM}}'` dans le `guest_exec`, et dans le fichier
   `sed -i 's/^ROOT_PW=.*/ROOT_PW="${PW:?}"/' x.sh`. Fichier venu de Windows : `sed -i 's/\r$//' x.sh` avant.
+  Pour remplacer le marqueur lui-même dans le fichier, ne jamais l'écrire tel quel dans le `sed` : le serveur le
+  remplace aussi dans le motif (`s/root/root/`), rien n'est changé et le fichier garde le texte littéral (vu le
+  2026-12-11 : mot de passe des stats HAProxy devenu `{{secret:…}}`). Écrire le motif avec des classes :
+  `sed "s/[{][{]secret:NOM[}][}]/$PW/g" x.sh > x-run.sh`, puis vérifier `grep -c 'secret:' x-run.sh` = 0.
 - **VM en français** (`new_debian_vm.py` installe `fr_FR`) : un script qui lit la sortie texte d'un outil doit
   forcer `LC_ALL=C` (`gpgv` écrit « Bonne signature », pas « Good signature » ; idem apt, systemctl).
 - **`mariadb --batch … -e 'SHOW SLAVE STATUS\G'`** ne donne pas des lignes `Clé: valeur` lisibles par awk :
