@@ -19,6 +19,7 @@ Outils du serveur MCP `vmws` : `vm_list`, `vm_start`, `vm_stop`, `vm_reset`, `vm
 | Joindre une Debian au domaine (realmd + sssd) | [recettes/debian-ad.md](recettes/debian-ad.md) |
 | Supprimer une VM, démonter un lab | [recettes/demonter-lab.md](recettes/demonter-lab.md) |
 | Lab Debian 13 : serveur en IP fixe, client avec bureau KDE, écran noir, miroir | [recettes/debian-lab.md](recettes/debian-lab.md) |
+| Architecture haute dispo Debian : HAProxy (web + SQL), réplication MariaDB, 2e serveur web synchronisé, Graylog | [recettes/debian-ha.md](recettes/debian-ha.md) |
 
 Les recettes courtes (réseau d'une VM, bibliothèque, DHCP VMware) sont plus bas dans ce fichier.
 
@@ -49,7 +50,13 @@ le dossier du skill copié dans leurs dossiers de skills (`~\.codex\skills`, `~\
   `vm_configure`, `vm_set_network` et `vm_register` restent soumis à confirmation. Changer ces fichiers de
   permissions, c'est l'utilisateur qui le décide : lui demander avant.
 - Vérifier : demander à chaque agent d'appeler `vm_list` et de citer les VM ; un agent qui « répond » sans
-  appel d'outil invente.
+  appel d'outil invente. Preuve chez codex : lignes `mcp: vmws/vm_list started/completed` dans sa sortie.
+- Lancer sans interface (validé le 2026-12-11) : `codex exec --skip-git-repo-check -c windows.sandbox=unelevated
+  -s workspace-write - < prompt.txt` (sans `--skip-git-repo-check`, il refuse hors dépôt git ; dans ce bac à
+  sable, bash ne démarre pas : ne pas lui demander de tester du bash) ; `vibe --trust --auto-approve
+  --prompt-file prompt.txt` ; `agy --mode accept-edits -p "$(cat prompt.txt)"` (pas de shell, seulement des
+  fichiers). Fichiers disjoints par agent, aucun commit. Leurs relectures se trompent parfois (faux bug, chemin
+  « corrigé » à tort) : vérifier chaque point dans la VM ou en bash avant de le faire appliquer.
 
 **Trouver le dépôt** (pour les scripts de `tools/`) : `(Get-Command vmws-mcp -ErrorAction SilentlyContinue).Source`,
 sinon `claude mcp get vmws` (ou la config MCP de l'agent, voir plus haut) : le chemin de `vmws-mcp.exe` est `<dépôt>\.venv\Scripts\vmws-mcp.exe`. Ne jamais
@@ -61,6 +68,9 @@ supposer un chemin : le demander à l'utilisateur si rien ne répond.
    `snapshot_take(vm, "avant-<action>-<date>")`. Si l'action échoue ensuite, proposer `snapshot_revert` à
    l'utilisateur (après avoir vérifié avec `snapshot_list` que le snapshot existe).
    Un seul snapshot par étape risquée : pas de snapshots en série « au cas où ».
+   **VM rangée sur un disque externe (USB) : snapshot à froid seulement** (`vm_stop`, `snapshot_take`,
+   `vm_start`). Vu deux fois le 2026-12-11 : juste après un snapshot à chaud, l'invité se fige (journal arrêté,
+   SSH fermé) et tout `guest_exec` finit en « vmrun ne répond pas » ; remède : « VM figée » plus bas.
 2. **Jamais de mot de passe en clair.** Dans un script, écrire `{{secret:NOM}}`. Si le secret manque,
    le serveur renvoie la commande à donner à l'utilisateur (`vmws-mcp set-secret NOM`) : la lui transmettre,
    ne jamais lui demander le mot de passe dans la conversation. Éviter l'apostrophe `'` dans ces secrets
@@ -83,6 +93,8 @@ supposer un chemin : le demander à l'utilisateur si rien ne répond.
    `set -euo pipefail` ; en PowerShell, `$ErrorActionPreference = 'Stop'` (le lanceur est en `Continue` et une
    cmdlet en échec ne change pas `$LASTEXITCODE`). Sortie coupée au-delà de 30 000 caractères : la sortie
    complète est dans le fichier `journal` indiqué par le résultat.
+   **`bash x.sh | tail` masque l'échec** (code 0 même si le script plante) : mettre `set -o pipefail` en tête
+   du `guest_exec`. Pour garder le code sous `set -e` : `rc=0; bash x.sh > x.log 2>&1 || rc=$?`.
 6. Les fichiers de l'hôte passent uniquement par le dossier d'échange (`guest_copy_to` / `guest_copy_from`,
    chemins relatifs). Par défaut `~\vmws-exchange` ; les clones vont dans `~\Documents\Virtual Machines`
    (`exchange_dir` et `clone_dir` dans `~\.vmws-mcp\config.toml`).
@@ -112,6 +124,16 @@ supposer un chemin : le demander à l'utilisateur si rien ne répond.
   sur la ligne de commande (le client lui-même le déconseille).
 - **Script relançable** : sauvegarde avec `[ -f x.bak ] || cp x x.bak` (ne pas écraser la sauvegarde d'origine),
   `sed -i '/motif/d'` avant d'ajouter des lignes, pas de `rm -rf` d'un dossier d'application déjà installé.
+- **Heredoc, ce qui est correct** : dans `<<EOF`, `\$uri` (une seule barre) donne bien `$uri`. Seul `\\$uri` (barre
+  doublée) est faux. Ne pas « corriger » un `\$` simple signalé par une relecture : le tester d'abord.
+- **Long script de l'hôte** : `guest_copy_to` puis `bash /root/x.sh` évite de coller 200 lignes, mais les
+  `{{secret:…}}` ne sont remplacés que dans le texte passé à `guest_exec`, jamais dans un fichier copié. Passer le
+  secret par l'environnement : `export PW='{{secret:NOM}}'` dans le `guest_exec`, et dans le fichier
+  `sed -i 's/^ROOT_PW=.*/ROOT_PW="${PW:?}"/' x.sh`. Fichier venu de Windows : `sed -i 's/\r$//' x.sh` avant.
+- **VM en français** (`new_debian_vm.py` installe `fr_FR`) : un script qui lit la sortie texte d'un outil doit
+  forcer `LC_ALL=C` (`gpgv` écrit « Bonne signature », pas « Good signature » ; idem apt, systemctl).
+- **`mariadb --batch … -e 'SHOW SLAVE STATUS\G'`** ne donne pas des lignes `Clé: valeur` lisibles par awk :
+  enlever `--batch`.
 
 ## Prérequis côté VM
 
@@ -193,6 +215,6 @@ Rappeler à l'utilisateur de le rétablir (`on`) quand le lab est démonté.
 | VM « introuvable » dans `vm_list` | Disque externe débranché ou dossier déplacé | Le dire et s'arrêter ; ne rien supprimer à moitié |
 | Outil inconnu (`vm_set_network`…) | Serveur MCP chargé avant sa mise à jour | Redémarrer l'agent (Claude Code, codex, vibe, agy) |
 | `guest_job` reste « en cours » après un redémarrage | La session invitée est morte avec le redémarrage ou le compte | Vérifier l'état réel dans la VM ; après un délai raisonnable, `vm_reset` |
-| VM figée : plus aucun outil invité ne répond, services injoignables, journal arrêté net (vu sur un serveur MariaDB, 2026-12-09) | Invité bloqué, cause pas toujours trouvable | Aucun outil n'annule un `guest_job` : ne plus attendre ce job (l'abandonner), `vm_reset(vm, hard=true)`, `guest_ip(vm, wait=true)`, puis vérifier services et données et relancer l'étape interrompue (script relançable) |
+| VM figée : plus aucun outil invité ne répond (« vmrun ne répond pas »), parfois avec `guest_tools_state` = `running` et un service encore joignable, journal arrêté net (serveurs MariaDB et nginx, 2026-12-09 et 2026-12-11 ; aussi au premier `vm_start` d'une VM sur disque externe) | Invité bloqué ; souvent juste après un snapshot à chaud d'une VM sur disque externe (règle 1) | Ne pas attendre plus de deux délais : `vm_reset(vm, hard=true)`, `guest_ip(vm, wait=true)`, puis relancer l'étape en `background=true` (appel `vmrun` court). Serveur MariaDB : `mariadb-check --all-databases` ensuite (une table MyISAM, ex. `searchindex` de MediaWiki, peut s'abîmer : `REPAIR TABLE … USE_FRM`) |
 | `snapshot_take` : « … doit être activée » | Plusieurs snapshots lancés en même temps | `snapshot_list` : le snapshot existe souvent ; sinon le relancer seul |
 | `guest_exec` refusé pour un compte Linux dont le mot de passe a été changé par un script | Mot de passe changé dans la VM (`chpasswd`) après la création : le coffre garde l'ancien | L'utilisateur relance `vmws-mcp set-credential "<VM>" <compte>` ; en attendant, passer par `root` |

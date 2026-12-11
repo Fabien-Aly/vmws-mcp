@@ -48,7 +48,14 @@ les scripts (`new_win11_vm.py` : `fr-FR`, `040c`, `Romance Standard Time` ; `new
    `ftp.fr.debian.org`, d'où le passage à `deb.debian.org`) :
    revenir (`key:alt+F1`), `key:Return` (Continuer) puis `key:Return` sur l'étape surlignée pour la relancer.
    Si l'erreur revient, ne pas relancer en boucle : arrêter, changer `mirror/http/hostname` dans
-   `new_debian_vm.py` et recréer la VM.
+   `new_debian_vm.py` et recréer la VM. Vu aussi avec `deb.debian.org` le 2026-12-11 (4 installations en même
+   temps, 143 ko/s) : une relance a suffi.
+   **Écran rouge « Miroir de l'archive Debian corrompu »** (journal : « mirror does not support the specified
+   release », le `wget …/Release` a échoué) = réseau saturé ou coupé, pas un vrai miroir faux :
+   `key:alt+F1`, `key:Return` (Continuer), puis `key:Return` deux fois (nom du miroir, puis répertoire
+   `/debian`, déjà remplis) ; le téléchargement repart. Pour éviter les deux erreurs : ne pas lancer plus de
+   2 installations à la fois.
+   **Python** : lancer les scripts avec `..\.venv\Scripts\python.exe` (le Python du système n'a pas `pycdlib`).
    Ne jamais choisir de tâche dans tasksel (c'est ainsi qu'un bureau s'installe).
 6. **Attendre la fin** : `guest_tools_state(vm)` = `running` (Windows : 15-25 min ; Debian : 10-15 min).
 7. **Vérifier** avec `guest_exec` : nom, IP en DHCP, RAM, disque, Tools ; Debian : `systemctl get-default`

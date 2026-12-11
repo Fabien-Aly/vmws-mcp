@@ -61,3 +61,14 @@ Toujours `deb.debian.org`. `ftp.fr.debian.org` a servi deux fois des paquets ab�
 hachage incohérente », 2026-12-07 et 2026-12-09). Sur une VM déjà installée :
 `sed -i 's#ftp\.fr\.debian\.org#deb.debian.org#g' /etc/apt/sources.list`, puis
 `apt-get update` et relancer l'installation (inutile de vider le cache).
+`deb.debian.org` n'immunise pas totalement (un paquet abîmé le 2026-12-11 pendant 4 installations
+simultanées) : c'est la relance de l'étape qui règle le problème.
+
+## Dépôts tiers sous Debian 13
+
+Depuis le 2026-02-01, `apt` (vérification par `sqv`) refuse les clés de dépôt liées en SHA1 : « Signing key …
+is not bound … SHA1 is not considered secure ». Vu avec le dépôt apt d'OpenSearch 2.x. Ne jamais contourner
+(`[trusted=yes]`, politique assouplie) : prendre le paquet `.deb` officiel du projet, vérifier l'empreinte
+`.sha512` publiée et la signature `.sig` avec `LC_ALL=C gpgv --keyring <clé officielle>`, puis
+`apt-get install -y /tmp/<paquet>.deb` (dépendances résolues par Debian). Exemple : `recettes/debian-ha.md`.
+Pas de `python3` dans une Debian minimale : lire du JSON avec `jq` (`apt-get install -y jq`).
